@@ -1,307 +1,419 @@
 import SwiftUI
 import AppKit
 import Foundation
+import Security
 
-struct AgentRow: Codable, Identifiable {
-    let id: String
-    let name: String
-    let installed: Bool
-    let path: String?
-    let supported_live: Bool
-    let enabled: Bool
-}
-struct Config: Codable {
-    let repo: String
-    let enabled: [String]
-    let snapshot: String?
-    let synced_at: String?
-}
+struct AgentRow: Codable, Identifiable { let id: String; let name: String; let installed: Bool; let path: String?; let supported_live: Bool; let enabled: Bool }
+struct Config: Codable { let repo: String; let enabled: [String]; let snapshot: String?; let demo_snapshot: String?; let synced_at: String? }
 struct RuleFile: Codable, Identifiable { let path: String; let sha256: String; var id: String { path } }
-struct Snapshot: Codable {
-    let version: String; let repo: String; let demo: Bool; let files: [RuleFile]; let synced_at: String
-}
-struct Job: Codable, Identifiable {
-    let id: String; let key: String; let agent: String; let mode: String; let title: String
-    let state: String; let version: Int; let rules_version: String; let created_at: String
-    let native_session: String?; let note: String?
-}
-struct Dependency: Codable { let installed: Bool; let status: String }
-struct HubState: Codable {
-    let config: Config; let agents: [AgentRow]; let snapshot: Snapshot?; let tasks: [Job]
-    let bitwarden: Dependency; let concord: Dependency
-}
-struct Response: Codable { let ok: Bool; let data: HubState?; let error: String? }
+struct Snapshot: Codable { let version: String; let repo: String; let demo: Bool; let files: [RuleFile]; let synced_at: String }
+struct Job: Codable, Identifiable { let id: String; let key: String; let agent: String; let mode: String; let title: String; let state: String; let version: Int; let rules_version: String; let created_at: String; let native_session: String?; let note: String? }
+struct Dependency: Codable { let installed: Bool; let path: String?; let status: String? }
+struct GitHubStatus: Codable { let installed: Bool; let status: String; let account: String?; let path: String? }
+struct RepoChoice: Codable, Identifiable { let name: String; let visibility: String; var id: String { name } }
+struct HubState: Codable { let config: Config; let agents: [AgentRow]; let snapshot: Snapshot?; let tasks: [Job]; let github: Dependency; let bitwarden: Dependency; let concord: Dependency; let npm_path: String?; let brew_path: String? }
+struct Response<T: Decodable>: Decodable { let ok: Bool; let data: T?; let error: String? }
 struct Basic: Codable { let ok: Bool; let error: String? }
+enum HubError: LocalizedError { case message(String); var errorDescription: String? { if case .message(let text) = self { return text }; return nil } }
 
-enum CoreError: LocalizedError {
-    case missing, failed(String)
-    var errorDescription: String? {
-        switch self { case .missing: return "找不到 App 內附核心或 Python 3。請重新執行安裝腳本。"
-        case .failed(let text): return text }
+func safeEnvironment() -> [String:String] {
+    ProcessInfo.processInfo.environment.filter { key, _ in
+        !["API_KEY","TOKEN","SECRET","PASSWORD","BASE_URL"].contains(where: { key.uppercased().contains($0) })
     }
 }
 func runCore(_ arguments: [String]) throws -> Data {
-    let p = Process(), output = Pipe(), errors = Pipe()
-    if let core = Bundle.main.resourceURL?.appendingPathComponent("hub-core/hub-core"),
-       FileManager.default.isExecutableFile(atPath: core.path) {
-        p.executableURL = core
-        p.arguments = arguments
+    let p = Process(), output = Pipe()
+    if let core = Bundle.main.resourceURL?.appendingPathComponent("hub-core/hub-core"), FileManager.default.isExecutableFile(atPath: core.path) {
+        p.executableURL = core; p.arguments = arguments
     } else {
-        guard let file = Bundle.main.url(forResource: "hub", withExtension: "py"),
-              let interpreter = Bundle.main.object(forInfoDictionaryKey: "AIHubPython") as? String,
-              FileManager.default.isExecutableFile(atPath: interpreter) else { throw CoreError.missing }
-        p.executableURL = URL(fileURLWithPath: interpreter)
-        p.arguments = [file.path] + arguments
+        guard let file = Bundle.main.url(forResource:"hub",withExtension:"py"),
+              let interpreter = Bundle.main.object(forInfoDictionaryKey:"AIHubPython") as? String,
+              FileManager.default.isExecutableFile(atPath:interpreter) else { throw HubError.message("找不到本機核心或 Python。請重新執行建置腳本。") }
+        p.executableURL = URL(fileURLWithPath:interpreter); p.arguments = [file.path] + arguments
     }
-    p.standardOutput = output
-    p.standardError = errors
-    p.environment = ProcessInfo.processInfo.environment.merging(["PYTHONUNBUFFERED": "1"]) { _, new in new }
+    p.standardOutput = output; p.standardError = FileHandle.nullDevice
+    p.environment = safeEnvironment().merging(["PYTHONUNBUFFERED":"1"]){ _,new in new }
     try p.run()
-    // Drain stderr independently; never surface raw provider output, which may contain credentials.
-    errors.fileHandleForReading.readabilityHandler = { h in _ = h.availableData }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    errors.fileHandleForReading.readabilityHandler = nil
-    guard !data.isEmpty else { throw CoreError.failed("核心未回傳結果。") }
+    let data = output.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    guard !data.isEmpty else { throw HubError.message("無法讀取本機狀態。") }
     return data
 }
+func decode<T:Decodable>(_ type:T.Type,_ args:[String]) throws -> T {
+    let r=try JSONDecoder().decode(Response<T>.self,from:runCore(args))
+    guard r.ok,let data=r.data else { throw HubError.message(r.error ?? "操作未完成") }
+    return data
+}
+func command(_ args:[String]) throws {
+    let r=try JSONDecoder().decode(Basic.self,from:runCore(args))
+    guard r.ok else { throw HubError.message(r.error ?? "操作未完成") }
+}
+func shellQuote(_ s:String)->String { "'" + s.replacingOccurrences(of:"'",with:"'\\''") + "'" }
 
-@MainActor final class HubModel: ObservableObject {
-    @Published var state: HubState?
-    @Published var busy = false
-    @Published var error: String?
-    @Published var repo = ""
-    @Published var selectedAgent = "claude"
-    @Published var title = ""
-    @Published var target = "codex"
-    func refresh() { perform(["state"], refreshOnly: true) }
-    func perform(_ args: [String], refreshOnly: Bool = false) {
-        guard !busy else { return }
-        busy = true; error = nil
+enum VaultKey {
+    static let query: [String:Any] = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"org.aihub.localbeta.bitwarden",kSecAttrAccount as String:"machine-access"]
+    static func get() -> String? {
+        var q=query; q[kSecReturnData as String]=true; var item:CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary,&item)==errSecSuccess,
+              let data=item as? Data else { return nil }
+        return String(data:data,encoding:.utf8)
+    }
+    static func store(_ token:String) throws {
+        let data=Data(token.utf8)
+        let status=SecItemUpdate(query as CFDictionary,[kSecValueData as String:data] as CFDictionary)
+        if status==errSecSuccess { return }
+        guard status==errSecItemNotFound else { throw HubError.message("無法儲存到 macOS 鑰匙圈。") }
+        var q=query; q[kSecValueData as String]=data
+        guard SecItemAdd(q as CFDictionary,nil)==errSecSuccess else { throw HubError.message("無法儲存到 macOS 鑰匙圈。") }
+    }
+    static func exists() -> Bool {
+        SecItemCopyMatching(query as CFDictionary,nil)==errSecSuccess
+    }
+    static func forget(){ SecItemDelete(query as CFDictionary) }
+    static func check(path:String,token:String) throws {
+        guard !token.isEmpty else { throw HubError.message("請先輸入 Secrets Manager 的機器存取權杖。") }
+        let p=Process(); p.executableURL=URL(fileURLWithPath:path); p.arguments=["project","list"]
+        p.environment=safeEnvironment().merging(["BWS_ACCESS_TOKEN":token]){ _,new in new }
+        p.standardOutput=FileHandle.nullDevice; p.standardError=FileHandle.nullDevice
+        try p.run()
+        let group=DispatchGroup(); group.enter()
+        DispatchQueue.global().async { p.waitUntilExit(); group.leave() }
+        if group.wait(timeout:.now()+20) == .timedOut { p.terminate(); throw HubError.message("Bitwarden 驗證逾時，請確認網路。") }
+        guard p.terminationStatus == 0 else { throw HubError.message("Bitwarden 驗證未通過。請確認機器帳號的存取權與服務區域。") }
+    }
+}
+@MainActor final class HubModel:ObservableObject {
+    @Published var state:HubState?
+    @Published var git:GitHubStatus?
+    @Published var repos:[RepoChoice]=[]
+    @Published var busy=false
+    @Published var checkingGit=false
+    @Published var error:String?
+    @Published var repo=""
+    @Published var selectedAgent="claude"
+    @Published var title=""
+    @Published var target="codex"
+    @Published var vaultVerified=false
+    @Published var vaultSaved=false
+    @Published var vaultBusy=false
+    @Published var concordFolder:URL?
+    @Published var concordReady=false
+    private var loadedRepo=false
+    private var loginPending=false
+    func reload(checkGit:Bool=true) {
+        perform([]); if checkGit { checkGitHub() }
+    }
+    func perform(_ args:[String]) {
+        guard !busy else {return}; busy=true; error=nil
         Task {
+            defer { busy=false }
             do {
-                let result = try await Task.detached(priority: .userInitiated) { () -> HubState in
-                    let raw = try runCore(args)
-                    if refreshOnly {
-                        let reply = try JSONDecoder().decode(Response.self, from: raw)
-                        guard reply.ok, let data = reply.data else { throw CoreError.failed(reply.error ?? "無法讀取狀態") }
-                        return data
-                    }
-                    let first = try JSONDecoder().decode(Basic.self, from: raw)
-                    guard first.ok else { throw CoreError.failed(first.error ?? "操作未成功") }
-                    let next = try JSONDecoder().decode(Response.self, from: runCore(["state"]))
-                    guard next.ok, let data = next.data else { throw CoreError.failed(next.error ?? "無法讀取狀態") }
-                    return data
+                let next=try await Task.detached(priority:.userInitiated) { () -> HubState in
+                    if !args.isEmpty {try command(args)}
+                    return try decode(HubState.self,["state"])
                 }.value
-                state = result
-                repo = result.config.repo
-            } catch { self.error = error.localizedDescription }
-            busy = false
+                state=next
+                if !loadedRepo { repo=next.config.repo; loadedRepo=true }
+                if !next.config.enabled.contains(selectedAgent), let first=next.config.enabled.first { selectedAgent=first }
+            } catch { self.error=error.localizedDescription }
         }
     }
-    func copyLogin() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("gh auth login --hostname github.com --web", forType: .string)
+    func checkGitHub() {
+        guard !checkingGit else {return}; checkingGit=true
+        Task {
+            defer { checkingGit=false }
+            do {
+                let value=try await Task.detached{try decode(GitHubStatus.self,["github-status"])}.value
+                git=value
+                if value.status=="connected" { loginPending=false }
+            } catch { self.error=error.localizedDescription }
+        }
+    }
+    func pollLogin() {
+        loginPending=true
+        Task {
+            for _ in 0..<24 {
+                try? await Task.sleep(nanoseconds:5_000_000_000)
+                if !loginPending { return }; checkGitHub()
+            }
+            loginPending=false
+        }
+    }
+    func listRepos() {
+        guard !busy else { return }; busy=true; error=nil
+        Task {
+            defer{busy=false}
+            do { repos=try await Task.detached{try decode([RepoChoice].self,["github-repos"])}.value; }
+            catch{ self.error=error.localizedDescription }
+        }
+    }
+    func openWeb(_ url:String){ guard let link=URL(string:url) else{return}; NSWorkspace.shared.open(link) }
+    func openTerminal(_ args:[String],folder:URL?=nil) {
+        do {
+            guard let exe=args.first,FileManager.default.isExecutableFile(atPath:exe) else { throw HubError.message("尚未找到所需的程式。") }
+            let dir=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("AIHub/launchers",isDirectory:true)
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let file=dir.appendingPathComponent("Connect-"+UUID().uuidString+".command")
+            let cd=folder.map{"cd "+shellQuote($0.path)+" || exit 1\n"} ?? ""
+            // Only explicitly selected fixed commands. No credential or user-entered prompt in the script.
+            let body="#!/bin/zsh\nset -e\nunset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GH_HOST\n"+cd+args.map(shellQuote).joined(separator:" ")+"\n"
+            try body.write(to:file,atomically:true,encoding:.utf8)
+            try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:file.path)
+            guard NSWorkspace.shared.open(file) else {throw HubError.message("無法開啟 Terminal。")}
+        } catch {self.error=error.localizedDescription}
+    }
+    func connectGitHub() {
+        if let path=git?.path ?? state?.github.path {
+            openTerminal([path,"auth","login","--hostname","github.com","--web","--clipboard"]); pollLogin()
+        } else { openWeb("https://cli.github.com/") }
+    }
+    func inspectSavedVault() { vaultSaved=VaultKey.exists() }
+    func verifyVault(_ given:String?=nil) {
+        guard !vaultBusy,let path=state?.bitwarden.path else {return}
+        guard let token=given ?? VaultKey.get(), !token.isEmpty else { error="請先在 Bitwarden 建立機器存取權杖。"; return }
+        vaultBusy=true; error=nil; vaultVerified=false
+        Task {
+            defer{vaultBusy=false}
+            do {
+                try await Task.detached { try VaultKey.check(path:path,token:token); if given != nil {try VaultKey.store(token)} }.value
+                vaultSaved=true; vaultVerified=true
+            } catch { self.error=error.localizedDescription }
+        }
+    }
+    func chooseConcordFolder() {
+        let p=NSOpenPanel(); p.canChooseDirectories=true;p.canChooseFiles=false;p.allowsMultipleSelection=false
+        p.message="選擇你允許 Concord 接入的專案資料夾"
+        if p.runModal() == .OK {concordFolder=p.url;concordReady=false}
+    }
+    func setupConcord() {
+        guard let path=state?.concord.path,let folder=concordFolder else{return}
+        openTerminal([path,"setup","--no-global","--no-adapters"],folder:folder)
+        concordReady=false
+    }
+    func concordDoctor() {
+        guard let path=state?.concord.path,let folder=concordFolder else{return}
+        openTerminal([path,"doctor"],folder:folder)
     }
 }
 
-enum Page: String, CaseIterable, Identifiable {
-    case agents = "Agent", rules = "規範與工具", work = "任務"
-    var id: String { rawValue }
-    var symbol: String {
-        switch self { case .agents: return "cpu"; case .rules: return "doc.text"; case .work: return "checklist" }
-    }
+enum Page:String,CaseIterable,Identifiable {
+    case connect="開始使用",rules="規範與工具",work="任務"
+    var id:String{rawValue}
+    var icon:String{switch self{case .connect:return "person.crop.circle.badge.checkmark";case .rules:return "doc.text";case .work:return "checklist"}}
 }
-struct StatusPill: View {
-    var text: String; var tint: Color = .secondary
-    var body: some View {
-        Label(text, systemImage: "circle.fill")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9).padding(.vertical, 5)
-            .background(tint.opacity(0.10), in: Capsule())
-    }
+struct Badge:View {
+    let title:String; var color:Color = .secondary
+    var body:some View { Text(title).font(.caption.weight(.medium)).foregroundStyle(color).padding(.horizontal,8).padding(.vertical,4).background(color.opacity(0.11),in:Capsule()).fixedSize() }
 }
-struct Panel<Content: View>: View {
-    let name: String; let subtitle: String?
-    let content: Content
-    init(_ name: String, subtitle: String? = nil, @ViewBuilder content: () -> Content) {
-        self.name = name; self.subtitle = subtitle; self.content = content()
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(name).font(.headline)
-            if let subtitle { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
+struct Card<Content:View>:View {
+    let title:String; let detail:String; let icon:String; let content:Content
+    init(_ title:String,_ detail:String,icon:String,@ViewBuilder content:()->Content){self.title=title;self.detail=detail;self.icon=icon;self.content=content()}
+    var body:some View {
+        VStack(alignment:.leading,spacing:15) {
+            HStack(alignment:.top,spacing:12){
+                Image(systemName:icon).font(.title2).foregroundStyle(Color.accentColor).frame(width:32,height:32)
+                VStack(alignment:.leading,spacing:4){Text(title).font(.headline);Text(detail).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)}
+                Spacer(minLength:0)
+            }
             content
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
+        }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
+          .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:11))
+          .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(Color(nsColor:.separatorColor).opacity(0.45)))
     }
 }
-
-struct ContentView: View {
-    @StateObject var hub = HubModel()
-    @State private var selection: Page? = .agents
-    private var page: Page { selection ?? .agents }
-    var body: some View {
+struct ContentView:View {
+    @StateObject private var hub=HubModel()
+    @State private var page:Page? = .connect
+    @State private var showVault=false
+    @State private var token=""
+    @State private var showRepoPicker=false
+    @State private var repoQuery=""
+    @State private var confirmConcord=false
+    @State private var confirmInstall=false
+    private var selected:Page{page ?? .connect}
+    private var gitConnected:Bool{hub.git?.status=="connected"}
+    private var realRules:Bool{hub.state?.snapshot?.demo==false}
+    var body:some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                Section("工作台") {
-                    ForEach(Page.allCases) { p in Label(p.rawValue, systemImage: p.symbol).tag(p) }
+            List(selection:$page) {
+                Section("工作流程") {
+                    ForEach(Page.allCases){item in Label(item.rawValue,systemImage:item.icon).tag(item)}
                 }
-            }.listStyle(.sidebar).navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
-                .safeAreaInset(edge: .bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("本機測試版", systemImage: "macmini").font(.caption.weight(.medium))
-                        Text("AI Hub 0.1 · 原廠帳號未接入").font(.caption2).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                }
+            }.listStyle(.sidebar).navigationSplitViewColumnWidth(min:170,ideal:190,max:220)
+              .safeAreaInset(edge:.bottom){VStack(alignment:.leading,spacing:5){
+                  Text("AI Hub").font(.headline);Text("0.2 · 本機開發預覽").font(.caption).foregroundStyle(.secondary)
+              }.frame(maxWidth:.infinity,alignment:.leading).padding(16)}
         } detail: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(page.rawValue).font(.largeTitle.bold())
-                            Text(page == .agents ? "發現本機代理，明確管理啟用權限。" : page == .rules ? "一個版本，所有 Agent 共用。" : "以合成資料驗證交接，不啟動真實模型。")
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        StatusPill(text: "安全測試", tint: .orange)
+                VStack(alignment:.leading,spacing:16) {
+                    VStack(alignment:.leading,spacing:5){
+                        Text(selected.rawValue).font(.largeTitle.weight(.semibold))
+                        Text(selected == .connect ? "先連上帳號，接著選擇共用規範，最後建立任務。" : selected == .rules ? "選一份 GitHub 規則庫，讓每次工作都有明確的規範版本。" : "選擇 Agent，先試走一遍不耗用任何模型額度的流程。")
+                            .font(.body).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     }
-                    if let error = hub.error {
-                        Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                    if let error=hub.error {
+                        HStack(alignment:.top){Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange);Text(error).fixedSize(horizontal:false,vertical:true);Spacer();Button("關閉"){hub.error=nil}.buttonStyle(.borderless)}.padding(12).background(Color.orange.opacity(0.08),in:RoundedRectangle(cornerRadius:8))
                     }
-                    switch page {
-                    case .agents: agentContent
-                    case .rules: rulesContent
-                    case .work: taskContent
+                    switch selected {
+                    case .connect:connections
+                    case .rules:rules
+                    case .work:work
                     }
-                }.padding(24).frame(maxWidth: 930).frame(maxWidth: .infinity)
-            }.background(Color(nsColor: .windowBackgroundColor))
-        }.frame(minWidth: 790, minHeight: 560)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { hub.refresh() } label: { Label("重新整理", systemImage: "arrow.clockwise") }.disabled(hub.busy)
-                }
-                ToolbarItem(placement: .automatic) { if hub.busy { ProgressView().controlSize(.small) } }
-            }.task { hub.refresh() }
-    }
-    var agentContent: some View {
-        VStack(spacing: 14) {
-            Panel("本機 Agent", subtitle: "僅偵測執行檔；偵測到不代表已登入或確認訂閱。") {
-                if let data = hub.state {
-                    ForEach(data.agents) { row in
-                        HStack(spacing: 12) {
-                            Image(systemName: row.id == "claude" ? "sparkle" : row.id == "codex" ? "terminal" : "cpu")
-                                .font(.title3).frame(width: 30).foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.name).font(.body.weight(.semibold))
-                                Text(row.installed ? "已找到執行檔" : "未找到 · 可進行合成測試")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            StatusPill(text: row.installed ? "已偵測" : "未安裝", tint: row.installed ? .green : .secondary)
-                            Toggle("啟用", isOn: Binding(get: { row.enabled }, set: { v in hub.perform(["enable", row.id, v ? "yes" : "no"]) }))
-                                .labelsHidden().toggleStyle(.switch).disabled(hub.busy)
-                                .accessibilityLabel("啟用 \(row.name)")
-                        }
-                        if row.id != data.agents.last?.id { Divider() }
-                    }
-                } else { Text("讀取本機狀態…").foregroundStyle(.secondary) }
-            }
-            Panel("連接與憑證") {
-                HStack { Label("GitHub CLI", systemImage: "arrow.up.right.square"); Spacer()
-                    Button("複製原廠登入指令") { hub.copyLogin() }
-                }
-                Text("在 Terminal 執行指令，透過 GitHub 官方流程登入。App 不收集密碼。").foregroundStyle(.secondary).font(.caption)
-                Divider()
-                HStack { Label("Bitwarden Secrets Manager", systemImage: "lock.shield"); Spacer()
-                    StatusPill(text: hub.state?.bitwarden.installed == true ? "已偵測 · 未授權" : "尚未接入")
-                }
-                Divider()
-                HStack { Label("Concord MCP", systemImage: "arrow.triangle.branch"); Spacer()
-                    StatusPill(text: hub.state?.concord.installed == true ? "已偵測 · 待驗證" : "尚未接入")
-                }
-            }
+                }.frame(maxWidth:760,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
+            }.background(Color(nsColor:.windowBackgroundColor))
         }
+        .frame(minWidth:790,minHeight:610)
+        .toolbar {ToolbarItem(placement:.primaryAction){Button{hub.reload()}label:{Label("重新檢查",systemImage:"arrow.clockwise")}.disabled(hub.busy)};ToolbarItem(placement:.automatic){if hub.busy || hub.checkingGit{ProgressView().controlSize(.small)}}}
+        .task{hub.reload();hub.inspectSavedVault()}
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)){_ in hub.reload()}
+        .sheet(isPresented:$showVault){vaultSheet}
+        .sheet(isPresented:$showRepoPicker){repoSheet}
+        .confirmationDialog("安裝 Concord MCP？",isPresented:$confirmInstall,titleVisibility:.visible){
+            Button("安裝") {if let path=hub.state?.npm_path {hub.openTerminal([path,"install","-g","@concord-ai/concord-mcp"])}}
+            Button("取消",role:.cancel){}
+        }message:{Text("將以官方 npm 套件安裝在本機，不會自動啟用任何 Agent。")}
+        .confirmationDialog("設定此專案的 Concord？",isPresented:$confirmConcord,titleVisibility:.visible){
+            Button("允許設定與開啟 Terminal"){hub.setupConcord()}
+            Button("取消",role:.cancel){}
+        }message:{Text("Concord 會設定選取的專案及必要的使用者層級設定（包含 Codex）。本次不啟用全域模式與自動配接器；若原本開啟全域模式，這將變更該設定。請先確定你允許這些變更。")}
     }
-    var rulesContent: some View {
-        VStack(spacing: 14) {
-            Panel("GitHub 唯一正本", subtitle: "同步只讀取指定版本的規則與 Skill.md，不修改倉庫，不執行來源腳本。") {
-                TextField("owner/repository", text: $hub.repo).textFieldStyle(.roundedBorder)
+    var connections:some View {
+        VStack(spacing:15){
+            Card("1 · GitHub","使用你自己的 GitHub 帳號；不需要在 AI Hub 輸入密碼。",icon:"link"){
                 HStack {
-                    Button("同步 GitHub") { hub.perform(["sync","--repo",hub.repo]) }.buttonStyle(.borderedProminent)
-                    Button("載入合成資料") { hub.perform(["sync","--demo","--version","1"]) }
-                    Button("模擬規則更新") { hub.perform(["sync","--demo","--version","2"]) }
-                }.disabled(hub.busy)
-                if let snapshot = hub.state?.snapshot {
-                    Divider()
-                    HStack { Text("版本").foregroundStyle(.secondary); Spacer(); Text(snapshot.version.prefix(12)).font(.system(.body,design:.monospaced)).textSelection(.enabled) }
-                    HStack { Text("來源").foregroundStyle(.secondary); Spacer(); Text(snapshot.repo); StatusPill(text: snapshot.demo ? "合成" : "GitHub", tint: snapshot.demo ? .orange : .green) }
-                    HStack { Text("已驗證檔案").foregroundStyle(.secondary); Spacer(); Text("\(snapshot.files.count)") }
-                }
-            }
-            Panel("規範版本與 Skills", subtitle: "核心核對完整性；正式的各 Agent 原生設定、MCP 與 Bitwarden 接入須在 Mac 驗收。") {
-                if let snapshot = hub.state?.snapshot {
-                    ForEach(Array(snapshot.files.prefix(30))) { file in
-                        HStack {
-                            Image(systemName: file.path.hasSuffix("SKILL.md") ? "puzzlepiece" : "doc.text").foregroundStyle(.secondary)
-                            Text(file.path).font(.callout).lineLimit(1).truncationMode(.middle)
-                            Spacer(); Text(file.sha256.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        Divider()
+                    VStack(alignment:.leading,spacing:4){
+                        Text(gitConnected ? "@"+(hub.git?.account ?? "") : gitStatusText).font(.headline)
+                        Text(gitConnected ? "已驗證登入，現在可以挑選規則庫。" : "按登入後會由 GitHub 官方頁面完成授權，回來時會自動重新檢查。").foregroundStyle(.secondary).font(.subheadline).fixedSize(horizontal:false,vertical:true)
                     }
-                    if snapshot.files.count > 30 { Text("只顯示前 30 筆；快照保留所有核准檔案。").font(.caption).foregroundStyle(.secondary) }
-                } else { Text("尚無已同步版本。").foregroundStyle(.secondary) }
+                    Spacer(minLength:12)
+                    Badge(title:gitConnected ? "已連線":"未驗證",color:gitConnected ? .green:.secondary)
+                }
+                HStack {
+                    if gitConnected {Button("下一步：選規則庫"){page = .rules}.buttonStyle(.borderedProminent)}
+                    else if hub.state?.github.installed == false {
+                        if let brew=hub.state?.brew_path {Button("安裝 GitHub CLI"){hub.openTerminal([brew,"install","gh"])}.buttonStyle(.borderedProminent)}
+                        else {Button("下載 GitHub CLI"){hub.openWeb("https://cli.github.com/")}.buttonStyle(.borderedProminent)}
+                    } else {Button("登入 GitHub"){hub.connectGitHub()}.buttonStyle(.borderedProminent).disabled(hub.checkingGit)}
+                    Button("重新確認登入"){hub.checkGitHub()}.disabled(hub.checkingGit)
+                }
+            }
+            Card("2 · 選擇 Agent","開啟你想使用的工具。找到執行檔不表示訂閱帳號已驗證。",icon:"cpu"){
+                if let agents=hub.state?.agents {
+                    ForEach(agents){row in
+                        HStack(alignment:.center,spacing:12){
+                            Image(systemName:row.id=="claude" ? "sparkles" : row.id=="codex" ? "terminal":"cpu").font(.title3).frame(width:28)
+                            VStack(alignment:.leading,spacing:3){Text(row.name).font(.body.weight(.medium));Text(row.supported_live ? (row.installed ? "已找到本機工具":"尚未安裝；仍可試用模擬流程") : "之後擴充支援").foregroundStyle(.secondary).font(.caption)}
+                            Spacer()
+                            Badge(title:row.installed ? "已偵測":"未安裝",color:row.installed ? .green:.secondary)
+                            Toggle("啟用 "+row.name,isOn:Binding(get:{row.enabled},set:{v in hub.perform(["enable",row.id,v ? "yes":"no"])})).labelsHidden().toggleStyle(.switch).disabled(hub.busy || !row.supported_live)
+                        }.padding(.vertical,5)
+                        if row.id != agents.last?.id{Divider()}
+                    }
+                } else {Text("正在讀取本機工具…").foregroundStyle(.secondary)}
+            }
+            Card("3 · Bitwarden（選填）","使用 Secrets Manager 管理 MCP 金鑰；不需要金鑰的工作可先跳過。",icon:"lock.shield"){
+                HStack{Text(hub.vaultVerified ? "機器帳號已驗證" : hub.vaultSaved ? "已存機器憑證，待重新驗證":"尚未連線");Spacer();Badge(title:hub.vaultVerified ? "已驗證":"選填",color:hub.vaultVerified ? .green:.secondary)}
+                HStack{
+                    Button("開啟 Bitwarden"){hub.openWeb("https://vault.bitwarden.com/")}.buttonStyle(.borderedProminent)
+                    Button("連接機器帳號"){if hub.state?.bitwarden.installed==true {showVault=true}else{hub.openWeb("https://bitwarden.com/help/secrets-manager-cli/")}}
+                    if hub.vaultSaved{Button("驗證"){hub.verifyVault()}.disabled(hub.vaultBusy);Button("移除"){VaultKey.forget();hub.vaultSaved=false;hub.vaultVerified=false}}
+                }
+                Text(hub.state?.bitwarden.installed==true ? "已偵測 Secrets Manager CLI；機器憑證只存 macOS 鑰匙圈，不進 GitHub 或模型提示。" : "尚未偵測 bws。按「連接機器帳號」開啟官方安裝說明。").font(.caption).foregroundStyle(.secondary)
+                Link("查看官方機器帳號設定指南",destination:URL(string:"https://bitwarden.com/help/secrets-manager-quick-start/")!)
+            }
+            Card("4 · Concord（選填）","讓兩個 Agent 在同一個專案交接。每個專案要先明確授權。",icon:"arrow.triangle.branch"){
+                HStack{Text(hub.state?.concord.installed==true ? "已偵測 Concord（不代表已配置）":"尚未安裝");Spacer();Badge(title:"選填")}
+                if hub.state?.concord.installed == true{
+                    HStack{Button("選擇專案"){hub.chooseConcordFolder()}.buttonStyle(.borderedProminent);Button("設定此專案"){confirmConcord=true}.disabled(hub.concordFolder==nil);Button("檢查連線"){hub.concordDoctor()}.disabled(hub.concordFolder==nil)}
+                    if let url=hub.concordFolder {Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary)}
+                }else{
+                    HStack{if hub.state?.npm_path != nil{Button("安裝 Concord"){confirmInstall=true}.buttonStyle(.borderedProminent)};Button("開啟安裝指南"){hub.openWeb("https://github.com/Get-Concord-AI/concord-mcp/blob/main/README.zh-TW.md")}}
+                }
+                Text("手動確認安裝及專案設定後，在對應 Agent 重啟並檢查 MCP；不會默默修改既有專案。").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
-    var taskContent: some View {
-        VStack(spacing: 14) {
-            Panel("啟動合成任務", subtitle: "這是無網路派工、無訂閱費的本地交接驗證。正式本機與雲端 Agent 啟動尚未開放。") {
-                Picker("Agent",selection: $hub.selectedAgent) {
-                    ForEach(hub.state?.agents.filter(\.enabled) ?? []) { row in Text(row.name).tag(row.id) }
+    var gitStatusText:String {
+        if hub.checkingGit{return "正在確認 GitHub 帳號…"}
+        switch hub.git?.status{case "missing":return "尚未找到 GitHub CLI";case "login_required":return "尚未確認登入";case "unverified":return "連線未驗證，請重新檢查網路";default:return "等待登入確認"}
+    }
+    var rules:some View {
+        VStack(spacing:15) {
+            Card("共用規則庫","GitHub 是唯一正本。同步只讀設定，不會改動原本的私人 repo。",icon:"books.vertical") {
+                if !gitConnected{HStack{Label("請先連接 GitHub",systemImage:"info.circle").foregroundStyle(.secondary);Spacer();Button("回到登入"){page = .connect}}}
+                HStack{
+                    TextField("GitHub repo，例如 owner/workspace-skills",text:$hub.repo).textFieldStyle(.roundedBorder)
+                    Button("選擇規則庫"){showRepoPicker=true;repoQuery="";hub.listRepos()}.disabled(!gitConnected)
                 }
-                TextField("測試任務名稱", text: $hub.title)
-                Button("建立測試任務") {
-                    let agent = hub.selectedAgent
-                    hub.perform(["task",agent,hub.title])
-                }.buttonStyle(.borderedProminent)
-                    .disabled(hub.busy || hub.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hub.state?.snapshot?.demo != true || !(hub.state?.config.enabled.contains(hub.selectedAgent) ?? false))
-            }
-            Panel("任務與交接", subtitle: "每筆任務固定規則版本；執行中不能交接，需先停止。") {
-                if hub.state?.tasks.isEmpty ?? true { Text("尚無任務。").foregroundStyle(.secondary) }
-                ForEach(hub.state?.tasks ?? []) { job in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(job.title).font(.headline)
-                            Spacer(); StatusPill(text: displayState(job.state), tint: job.state=="running" ? .blue : job.state=="completed" ? .green : .secondary)
-                        }
-                        Text("\(job.agent)  ·  規則 \(job.rules_version.prefix(10))  ·  版本 \(job.version)").font(.caption.monospaced()).foregroundStyle(.secondary)
-                        HStack {
-                            if job.state == "ready" { Button("開始模擬") { transition(job,"start") } }
-                            if job.state == "running" { Button("完成") { transition(job,"finish") }; Button("停止") { transition(job,"stop") } }
-                            if job.state == "stopped" {
-                                Picker("交接給",selection: $hub.target) { ForEach(hub.state?.agents.filter(\.enabled) ?? []) { row in Text(row.name).tag(row.id) } }.frame(maxWidth: 220)
-                                Button("確認交接") { hub.perform(["transition",job.id,"handoff",String(job.version),"--agent",hub.target]) }.disabled(!(hub.state?.config.enabled.contains(hub.target) ?? false))
-                            }
-                        }.disabled(hub.busy)
-                    }.padding(.vertical, 4)
+                Button("同步這份規則"){hub.perform(["sync","--repo",hub.repo])}.buttonStyle(.borderedProminent).disabled(!gitConnected || hub.repo.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || hub.busy)
+                if let snap=hub.state?.snapshot, !snap.demo{
                     Divider()
+                    Label("已同步 "+snap.repo,systemImage:"checkmark.circle.fill").foregroundStyle(.green)
+                    Text("版本 "+String(snap.version.prefix(10))+" · "+String(snap.files.count)+" 個規則檔").font(.subheadline).foregroundStyle(.secondary)
+                } else {Text("目前尚無正式共用規則。選擇 repo 後按一次同步。").font(.subheadline).foregroundStyle(.secondary)}
+            }
+            Card("已同步的規範","查看實際抓到的 AGENTS.md 與 Skills；此版本僅建立唯讀快照，不自動改其他 Agent 的原生設定。",icon:"doc.text"){
+                if let snap=hub.state?.snapshot, !snap.demo {
+                    ForEach(Array(snap.files.prefix(25))){file in HStack{Image(systemName:file.path.hasSuffix("SKILL.md") ? "puzzlepiece":"doc.text").foregroundStyle(.secondary);Text(file.path).lineLimit(1).truncationMode(.middle);Spacer()}.font(.callout);Divider()}
+                    if snap.files.count>25 {Text("另外 \(snap.files.count-25) 個檔案已保存在快照。").font(.caption).foregroundStyle(.secondary)}
+                }else{Text("這裡會顯示同步結果。").foregroundStyle(.secondary)}
+            }
+            Card("工具與權限","Bitwarden 和 Concord 從開始使用頁面個別接入。MCP／Skills 的跨 Agent 自動套用還在開發，未完成前不會偷偷覆寫設定。",icon:"slider.horizontal.3"){
+                Button("管理連接"){page = .connect}.buttonStyle(.bordered)
+            }
+        }
+    }
+    var work:some View {
+        VStack(spacing:15){
+            Card("建立第一個任務","先試用模擬流程。沒有模型請求，也不會動到正式專案或使用訂閱額度。",icon:"play.circle"){
+                if hub.state?.config.enabled.isEmpty != false {HStack{Text("還沒有啟用 Agent。").foregroundStyle(.secondary);Spacer();Button("選擇 Agent"){page = .connect}}}
+                if hub.state?.config.demo_snapshot==nil && hub.state?.snapshot?.demo != true {
+                    Button("準備示範資料"){hub.perform(["sync","--demo","--version","1"])}.buttonStyle(.borderedProminent).disabled(hub.busy)
+                }else{
+                    Picker("執行工具",selection:$hub.selectedAgent){ForEach(hub.state?.agents.filter(\.enabled) ?? []){row in Text(row.name).tag(row.id)}}
+                    TextField("要做什麼？例如：整理這週的待辦",text:$hub.title).textFieldStyle(.roundedBorder)
+                    Button("建立模擬任務"){hub.perform(["task",hub.selectedAgent,hub.title])}.buttonStyle(.borderedProminent).disabled(hub.busy || hub.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !(hub.state?.config.enabled.contains(hub.selectedAgent) ?? false))
+                    Text("先建立工作，按開始體驗執行；停止後可以交給另一個已開啟的 Agent。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Card("工作清單","這裡是真正的本機模擬任務紀錄。原廠雲端與訂閱派工尚未開放，因此不會冒用額度。",icon:"list.bullet.rectangle"){
+                if hub.state?.tasks.isEmpty != false {Text("還沒有任務。從上方開始第一個。").foregroundStyle(.secondary)}
+                ForEach(hub.state?.tasks ?? []){job in
+                    VStack(alignment:.leading,spacing:8){
+                        HStack{Text(job.title).font(.headline);Spacer();Badge(title:stateText(job.state),color:job.state=="running" ? .blue:job.state=="completed" ? .green:.secondary)}
+                        Text((hub.state?.agents.first(where:{$0.id==job.agent})?.name ?? job.agent)+" · 規則版本 "+String(job.rules_version.prefix(8))).font(.caption).foregroundStyle(.secondary)
+                        HStack{
+                            if job.state=="ready"{Button("開始"){transition(job,"start")}.buttonStyle(.borderedProminent)}
+                            if job.state=="running"{Button("完成"){transition(job,"finish")}.buttonStyle(.borderedProminent);Button("停止"){transition(job,"stop")}}
+                            if job.state=="stopped"{Picker("交給",selection:$hub.target){ForEach(hub.state?.agents.filter{$0.enabled && $0.id != job.agent} ?? []){row in Text(row.name).tag(row.id)}}.frame(maxWidth:220);Button("確認交接"){hub.perform(["transition",job.id,"handoff",String(job.version),"--agent",hub.target])}.disabled(hub.target==job.agent || !(hub.state?.config.enabled.contains(hub.target) ?? false))}
+                        }.disabled(hub.busy)
+                    }.padding(.vertical,4);Divider()
                 }
             }
         }
     }
-    func displayState(_ text: String) -> String {
-        ["ready":"待啟動","running":"模擬中","stopped":"已停止","completed":"已完成"][text] ?? text
+    var vaultSheet:some View{
+        VStack(alignment:.leading,spacing:16){
+            Text("連接 Bitwarden 機器帳號").font(.title2.bold())
+            Text("在 Bitwarden Secrets Manager 建立僅有必要讀取權限的機器帳號，將存取權杖輸入此本機安全欄位。不是 Bitwarden 網頁登入密碼。").fixedSize(horizontal:false,vertical:true)
+            Link("開啟官方建立權杖說明",destination:URL(string:"https://bitwarden.com/help/access-tokens/")!)
+            SecureField("機器存取權杖",text:$token).textFieldStyle(.roundedBorder)
+            Text("只在驗證成功後存進 macOS 鑰匙圈。AI Hub 不列印或保存 Vault 內的秘密。").font(.caption).foregroundStyle(.secondary)
+            HStack{Spacer();Button("取消"){token="";showVault=false};Button("驗證並連接"){let value=token.trimmingCharacters(in:.whitespacesAndNewlines);token="";showVault=false;hub.verifyVault(value)}.buttonStyle(.borderedProminent).disabled(token.isEmpty || hub.vaultBusy)}
+        }.padding(24).frame(width:480)
     }
-    func transition(_ job: Job,_ action: String) { hub.perform(["transition",job.id,action,String(job.version)]) }
+    var repoSheet:some View{
+        VStack(alignment:.leading,spacing:14){
+            Text("選擇共用規則庫").font(.title2.bold())
+            Text("列出你帳號最近的 GitHub repo。找不到時，可在原畫面直接輸入 owner/repository。").foregroundStyle(.secondary)
+            TextField("搜尋名稱",text:$repoQuery).textFieldStyle(.roundedBorder)
+            if hub.busy{ProgressView("正在讀取 GitHub…")}
+            List(hub.repos.filter{repoQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(repoQuery)}){row in Button{hub.repo=row.name;showRepoPicker=false}label:{HStack{Text(row.name);Spacer();Badge(title:row.visibility=="PRIVATE" ? "私人":"公開")}}.buttonStyle(.plain)}
+            Button("關閉"){showRepoPicker=false}.keyboardShortcut(.cancelAction)
+        }.padding(22).frame(width:590,height:450)
+    }
+    func stateText(_ s:String)->String{["ready":"待開始","running":"執行模擬中","stopped":"已停止","completed":"完成"][s] ?? s}
+    func transition(_ job:Job,_ action:String){hub.perform(["transition",job.id,action,String(job.version)])}
 }
-@main struct AIHubApp: App {
-    var body: some Scene {
-        WindowGroup("AI Hub") { ContentView() }.defaultSize(width: 980,height: 690)
-            .commands { CommandGroup(replacing: .newItem) {} }
-    }
+@main struct AIHubApp:App{
+    var body:some Scene{WindowGroup("AI Hub"){ContentView()}.defaultSize(width:970,height:730).commands{CommandGroup(replacing:.newItem){}}}
 }

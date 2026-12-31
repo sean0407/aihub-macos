@@ -40,14 +40,35 @@ def locked():
         finally: fcntl.flock(f,fcntl.LOCK_UN)
 def find_cli(name):
     # Mac applications launched from Finder have a short PATH.
-    paths=[str(pathlib.Path.home()/".local/bin"),str(pathlib.Path.home()/".npm-global/bin"),"/opt/homebrew/bin","/usr/local/bin",os.environ.get("PATH",""),"/usr/bin","/bin"]
+    home=pathlib.Path.home()
+    node_bins=sorted((home/".nvm/versions/node").glob("*/bin"),reverse=True)
+    paths=[str(home/".local/bin"),str(home/".npm-global/bin"),str(home/".volta/bin"),str(home/".local/share/mise/shims"),"/opt/homebrew/bin","/usr/local/bin","/opt/local/bin",os.environ.get("PATH",""),"/usr/bin","/bin",*[str(p) for p in node_bins]]
     return shutil.which(name,path=os.pathsep.join(paths))
 def scan():
     return [{"id":k,"name":v[0],"installed":bool(find_cli(v[1])),"path":find_cli(v[1]),"supported_live":k in {"claude","codex"},"enabled":k in settings()["enabled"]} for k,v in AGENTS.items()]
 def safe_env():
     # Subscription launches must not accidentally use externally supplied model API keys.
-    denied={"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","OPENAI_API_KEY","OPENAI_BASE_URL","ANTHROPIC_BASE_URL","CLAUDE_CODE_OAUTH_TOKEN","BWS_ACCESS_TOKEN","BWS_SERVER_URL","BW_SESSION","GH_TOKEN","GITHUB_TOKEN","XAI_API_KEY","GROK_API_KEY","META_API_KEY"}
+    denied={"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","OPENAI_API_KEY","OPENAI_BASE_URL","ANTHROPIC_BASE_URL","CLAUDE_CODE_OAUTH_TOKEN","BWS_ACCESS_TOKEN","BWS_SERVER_URL","BW_SESSION","GH_TOKEN","GITHUB_TOKEN","GH_HOST","GH_ENTERPRISE_TOKEN","XAI_API_KEY","GROK_API_KEY","META_API_KEY"}
     return {k:v for k,v in os.environ.items() if k not in denied and not any(x in k.upper() for x in ("API_KEY","TOKEN","SECRET","PASSWORD"))}
+def github_status():
+    binary=find_cli("gh")
+    if not binary: return {"installed":False,"status":"missing","account":None,"path":None}
+    try:
+        p=subprocess.run([binary,"api","--hostname","github.com","user","--jq",".login"],env=safe_env(),capture_output=True,timeout=12,check=False)
+        login=p.stdout.decode("utf-8",errors="replace").strip()
+        if p.returncode==0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}",login):
+            return {"installed":True,"status":"connected","account":login,"path":binary}
+        # Never surface stderr (may contain credentials). Avoid treating network failure as logout.
+        auth=subprocess.run([binary,"auth","status","--hostname","github.com"],env=safe_env(),capture_output=True,timeout=8,check=False)
+        return {"installed":True,"status":"unverified" if auth.returncode==0 else "login_required","account":None,"path":binary}
+    except (OSError,subprocess.TimeoutExpired):
+        return {"installed":True,"status":"unverified","account":None,"path":binary}
+def github_repositories():
+    status=github_status()
+    if status["status"]!="connected": raise HubError("先完成 GitHub 登入並重新檢查。")
+    raw=gh(["repo","list",status["account"],"--limit","100","--json","nameWithOwner,visibility"],timeout=20)
+    rows=json.loads(raw)
+    return [{"name":repo_path(r["nameWithOwner"]),"visibility":r["visibility"]} for r in rows if isinstance(r,dict) and isinstance(r.get("nameWithOwner"),str)]
 def gh(args, timeout=90):
     binary=find_cli("gh")
     if not binary: raise HubError("未安裝 GitHub CLI（gh）。請先安裝並使用原廠登入。")
@@ -113,12 +134,21 @@ def sync(repo, demo=False, version="1"):
     if not demo: repo=repo_path(repo)
     if demo: archive,sha=demo_archive(version); repo="fixture/demo"
     else:
-        sha=gh(["api",f"repos/{repo}/commits/main","--jq",".sha"]).decode().strip()
+        branch=gh(["api","--hostname","github.com",f"repos/{repo}","--jq",".default_branch"]).decode().strip()
+        if not branch or len(branch)>200 or any(c in branch for c in "\r\n?&#"): raise HubError("無有效 GitHub 預設分支")
+        from urllib.parse import quote
+        sha=gh(["api","--hostname","github.com",f"repos/{repo}/commits/{quote(branch,safe='')}","--jq",".sha"]).decode().strip()
         if not SHA_RE.fullmatch(sha): raise HubError("GitHub 無有效 commit SHA")
-        archive=gh(["api",f"repos/{repo}/tarball/{sha}"],timeout=180)
+        archive=gh(["api","--hostname","github.com",f"repos/{repo}/tarball/{sha}"],timeout=180)
     with locked():
         m=snapshot_from_archive(archive,sha,repo,demo)
-        c=settings(); c["repo"]=repo if not demo else c["repo"]; c["snapshot"]=sha; c["synced_at"]=now()
+        c=settings(); c["repo"]=repo if not demo else c["repo"]
+        if demo:
+            c["demo_snapshot"]=sha
+            # A demo must never replace an active real rules version.
+            if not c.get("snapshot") or current()["demo"]: c["snapshot"]=sha
+        else: c["snapshot"]=sha
+        c["synced_at"]=now()
         atomic_json(ROOT/"config.json",c)
     return m
 def current():
@@ -139,7 +169,11 @@ def task_create(agent,mode,title,key=None):
     if mode!="demo": raise HubError("正式執行尚未在 Mac／原廠帳號實測，初版僅開放合成任務。")
     if not title.strip() or len(title)>256: raise HubError("請輸入 1–256 字的任務名稱")
     with locked():
-        c=settings(); m=current()
+        c=settings(); sha=c.get("demo_snapshot")
+        if sha and SHA_RE.fullmatch(sha):
+            dest=ROOT/"snapshots"/sha; m=read_json(dest/"manifest.json",{})
+            verify_snapshot(dest,m)
+        else: m=current()
         if agent not in c["enabled"]: raise HubError("請先啟用 Agent")
         if not m or not m["demo"]: raise HubError("請先同步合成規則")
         rows=tasks(); key=key or str(uuid.uuid4())
@@ -164,16 +198,20 @@ def transition(task_id,action,revision,agent=None):
         else: raise HubError("不可進行此轉態；必須先確認上一 Agent 停止")
         row["version"]+=1; row["updated_at"]=now(); atomic_json(ROOT/"tasks.json",rows); return row
 def state():
-    setup(); return {"config":settings(),"agents":scan(),"snapshot":current(),"tasks":tasks(),"bitwarden":{"installed":bool(find_cli("bws")),"status":"尚未授權；不讀取金鑰"},"concord":{"installed":bool(find_cli("concord")),"status":"待實機整合驗證"}}
+    setup(); return {"config":settings(),"agents":scan(),"snapshot":current(),"tasks":tasks(),
+        "github":{"installed":bool(find_cli("gh")),"path":find_cli("gh")},
+        "bitwarden":{"installed":bool(find_cli("bws")),"path":find_cli("bws"),"status":"尚未授權；不讀取金鑰"},
+        "concord":{"installed":bool(find_cli("concord")),"path":find_cli("concord"),"status":"待實機整合驗證"},
+        "npm_path":find_cli("npm"),"brew_path":find_cli("brew")}
 def main(argv=None):
     p=argparse.ArgumentParser(); s=p.add_subparsers(dest="cmd",required=True)
-    s.add_parser("state"); q=s.add_parser("sync");q.add_argument("--repo",default=settings()["repo"]);q.add_argument("--demo",action="store_true");q.add_argument("--version",default="1")
+    s.add_parser("state"); s.add_parser("github-status"); s.add_parser("github-repos"); q=s.add_parser("sync");q.add_argument("--repo",default=settings()["repo"]);q.add_argument("--demo",action="store_true");q.add_argument("--version",default="1")
     q=s.add_parser("enable");q.add_argument("agent");q.add_argument("enabled",choices=["yes","no"])
     q=s.add_parser("task");q.add_argument("agent");q.add_argument("title");q.add_argument("--mode",default="demo");q.add_argument("--key")
     q=s.add_parser("transition");q.add_argument("id");q.add_argument("action",choices=["start","stop","finish","handoff"]);q.add_argument("version",type=int);q.add_argument("--agent")
     a=p.parse_args(argv);setup()
     try:
-        obj={"state":lambda:state(),"sync":lambda:sync(a.repo,a.demo,a.version),"enable":lambda:enable(a.agent,a.enabled=="yes"),"task":lambda:task_create(a.agent,a.mode,a.title,a.key),"transition":lambda:transition(a.id,a.action,a.version,a.agent)}[a.cmd]()
+        obj={"state":lambda:state(),"github-status":github_status,"github-repos":github_repositories,"sync":lambda:sync(a.repo,a.demo,a.version),"enable":lambda:enable(a.agent,a.enabled=="yes"),"task":lambda:task_create(a.agent,a.mode,a.title,a.key),"transition":lambda:transition(a.id,a.action,a.version,a.agent)}[a.cmd]()
         print(json.dumps({"ok":True,"data":obj},ensure_ascii=False)); return 0
     except Exception as e:
         # Do not print subprocess logs or raw secret-bearing exceptions.
