@@ -69,16 +69,25 @@ enum VaultKey {
         SecItemCopyMatching(query as CFDictionary,nil)==errSecSuccess
     }
     static func forget(){ SecItemDelete(query as CFDictionary) }
-    static func check(path:String,token:String) throws {
+    static func check(path:String,token:String,project:String) throws {
         guard !token.isEmpty else { throw HubError.message("請先輸入 Secrets Manager 的機器存取權杖。") }
         let p=Process(); p.executableURL=URL(fileURLWithPath:path); p.arguments=["project","list"]
         p.environment=safeEnvironment().merging(["BWS_ACCESS_TOKEN":token]){ _,new in new }
-        p.standardOutput=FileHandle.nullDevice; p.standardError=FileHandle.nullDevice
+        let output=Pipe()
+        p.standardOutput=output; p.standardError=FileHandle.nullDevice
         try p.run()
-        let group=DispatchGroup(); group.enter()
-        DispatchQueue.global().async { p.waitUntilExit(); group.leave() }
-        if group.wait(timeout:.now()+20) == .timedOut { p.terminate(); throw HubError.message("Bitwarden 驗證逾時，請確認網路。") }
-        guard p.terminationStatus == 0 else { throw HubError.message("Bitwarden 驗證未通過。請確認機器帳號的存取權與服務區域。") }
+        let timeout=DispatchWorkItem { if p.isRunning {p.terminate()} }
+        DispatchQueue.global().asyncAfter(deadline:.now()+20,execute:timeout)
+        let data=output.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit(); timeout.cancel()
+        guard p.terminationStatus == 0 else { throw HubError.message("Bitwarden 驗證未通過。請確認網路、機器帳號與服務區域。") }
+        // Verify the intended project is accessible, not merely that authentication succeeded.
+        struct Project:Decodable { let id:String; let name:String }
+        guard let projects=try? JSONDecoder().decode([Project].self,from:data) else {
+            throw HubError.message("無法確認 Bitwarden 專案清單；未儲存新權杖。")
+        }
+        let matched=projects.filter {$0.name==project && UUID(uuidString:$0.id) != nil}
+        guard matched.count==1 else {throw HubError.message("機器帳號未取得唯一的指定專案。請檢查名稱與唯讀授權。")}
     }
 }
 @MainActor final class HubModel:ObservableObject {
@@ -95,6 +104,7 @@ enum VaultKey {
     @Published var vaultVerified=false
     @Published var vaultSaved=false
     @Published var vaultBusy=false
+    @Published var vaultProject=UserDefaults.standard.string(forKey:"vaultProject") ?? "AI Hub"
     @Published var concordFolder:URL?
     @Published var concordReady=false
     private var loadedRepo=false
@@ -170,12 +180,14 @@ enum VaultKey {
     func verifyVault(_ given:String?=nil) {
         guard !vaultBusy,let path=state?.bitwarden.path else {return}
         guard let token=given ?? VaultKey.get(), !token.isEmpty else { error="請先在 Bitwarden 建立機器存取權杖。"; return }
+        let project=vaultProject.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !project.isEmpty,project.count<=100 else {error="請輸入 Bitwarden 專案名稱。";return}
         vaultBusy=true; error=nil; vaultVerified=false
         Task {
             defer{vaultBusy=false}
             do {
-                try await Task.detached { try VaultKey.check(path:path,token:token); if given != nil {try VaultKey.store(token)} }.value
-                vaultSaved=true; vaultVerified=true
+                try await Task.detached { try VaultKey.check(path:path,token:token,project:project); if given != nil {try VaultKey.store(token)} }.value
+                vaultSaved=true; vaultVerified=true; UserDefaults.standard.set(project,forKey:"vaultProject")
             } catch { self.error=error.localizedDescription }
         }
     }
@@ -183,11 +195,6 @@ enum VaultKey {
         let p=NSOpenPanel(); p.canChooseDirectories=true;p.canChooseFiles=false;p.allowsMultipleSelection=false
         p.message="選擇你允許 Concord 接入的專案資料夾"
         if p.runModal() == .OK {concordFolder=p.url;concordReady=false}
-    }
-    func setupConcord() {
-        guard let path=state?.concord.path,let folder=concordFolder else{return}
-        openTerminal([path,"setup","--no-global","--no-adapters"],folder:folder)
-        concordReady=false
     }
     func concordDoctor() {
         guard let path=state?.concord.path,let folder=concordFolder else{return}
@@ -227,7 +234,7 @@ struct ContentView:View {
     @State private var token=""
     @State private var showRepoPicker=false
     @State private var repoQuery=""
-    @State private var confirmConcord=false
+    @State private var expandOptional=false
     @State private var confirmInstall=false
     private var selected:Page{page ?? .connect}
     private var gitConnected:Bool{hub.git?.status=="connected"}
@@ -240,7 +247,7 @@ struct ContentView:View {
                 }
             }.listStyle(.sidebar).navigationSplitViewColumnWidth(min:170,ideal:190,max:220)
               .safeAreaInset(edge:.bottom){VStack(alignment:.leading,spacing:5){
-                  Text("AI Hub").font(.headline);Text("0.2 · 本機開發預覽").font(.caption).foregroundStyle(.secondary)
+                  Text("AI Hub").font(.headline);Text("0.3 · 本機開發預覽").font(.caption).foregroundStyle(.secondary)
               }.frame(maxWidth:.infinity,alignment:.leading).padding(16)}
         } detail: {
             ScrollView {
@@ -271,10 +278,7 @@ struct ContentView:View {
             Button("安裝") {if let path=hub.state?.npm_path {hub.openTerminal([path,"install","-g","@concord-ai/concord-mcp"])}}
             Button("取消",role:.cancel){}
         }message:{Text("將以官方 npm 套件安裝在本機，不會自動啟用任何 Agent。")}
-        .confirmationDialog("設定此專案的 Concord？",isPresented:$confirmConcord,titleVisibility:.visible){
-            Button("允許設定與開啟 Terminal"){hub.setupConcord()}
-            Button("取消",role:.cancel){}
-        }message:{Text("Concord 會設定選取的專案及必要的使用者層級設定（包含 Codex）。本次不啟用全域模式與自動配接器；若原本開啟全域模式，這將變更該設定。請先確定你允許這些變更。")}
+
     }
     var connections:some View {
         VStack(spacing:15){
@@ -310,11 +314,14 @@ struct ContentView:View {
                     }
                 } else {Text("正在讀取本機工具…").foregroundStyle(.secondary)}
             }
+            DisclosureGroup(isExpanded:$expandOptional) {
+              VStack(spacing:15) {
             Card("3 · Bitwarden（選填）","使用 Secrets Manager 管理 MCP 金鑰；不需要金鑰的工作可先跳過。",icon:"lock.shield"){
-                HStack{Text(hub.vaultVerified ? "機器帳號已驗證" : hub.vaultSaved ? "已存機器憑證，待重新驗證":"尚未連線");Spacer();Badge(title:hub.vaultVerified ? "已驗證":"選填",color:hub.vaultVerified ? .green:.secondary)}
+                HStack{Text(hub.vaultVerified ? "已確認指定專案可存取" : hub.vaultSaved ? "已存機器憑證，待重新驗證":"尚未連線");Spacer();Badge(title:hub.vaultVerified ? "專案可讀":"選填",color:hub.vaultVerified ? .green:.secondary)}
                 HStack{
                     Button("開啟 Bitwarden"){hub.openWeb("https://vault.bitwarden.com/")}.buttonStyle(.borderedProminent)
-                    Button("連接機器帳號"){if hub.state?.bitwarden.installed==true {showVault=true}else{hub.openWeb("https://bitwarden.com/help/secrets-manager-cli/")}}
+                    if hub.state?.bitwarden.installed==true {Button("連接機器帳號"){showVault=true}}
+                    else {Button("安裝 bws（官方說明）"){hub.openWeb("https://bitwarden.com/help/secrets-manager-cli/#download-and-install")}}
                     if hub.vaultSaved{Button("驗證"){hub.verifyVault()}.disabled(hub.vaultBusy);Button("移除"){VaultKey.forget();hub.vaultSaved=false;hub.vaultVerified=false}}
                 }
                 Text(hub.state?.bitwarden.installed==true ? "已偵測 Secrets Manager CLI；機器憑證只存 macOS 鑰匙圈，不進 GitHub 或模型提示。" : "尚未偵測 bws。按「連接機器帳號」開啟官方安裝說明。").font(.caption).foregroundStyle(.secondary)
@@ -323,13 +330,15 @@ struct ContentView:View {
             Card("4 · Concord（選填）","讓兩個 Agent 在同一個專案交接。每個專案要先明確授權。",icon:"arrow.triangle.branch"){
                 HStack{Text(hub.state?.concord.installed==true ? "已偵測 Concord（不代表已配置）":"尚未安裝");Spacer();Badge(title:"選填")}
                 if hub.state?.concord.installed == true{
-                    HStack{Button("選擇專案"){hub.chooseConcordFolder()}.buttonStyle(.borderedProminent);Button("設定此專案"){confirmConcord=true}.disabled(hub.concordFolder==nil);Button("檢查連線"){hub.concordDoctor()}.disabled(hub.concordFolder==nil)}
+                    HStack{Button("選擇專案"){hub.chooseConcordFolder()};Button("檢查現有設定"){hub.concordDoctor()}.disabled(hub.concordFolder==nil)}
                     if let url=hub.concordFolder {Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary)}
                 }else{
                     HStack{if hub.state?.npm_path != nil{Button("安裝 Concord"){confirmInstall=true}.buttonStyle(.borderedProminent)};Button("開啟安裝指南"){hub.openWeb("https://github.com/Get-Concord-AI/concord-mcp/blob/main/README.zh-TW.md")}}
                 }
-                Text("手動確認安裝及專案設定後，在對應 Agent 重啟並檢查 MCP；不會默默修改既有專案。").font(.caption).foregroundStyle(.secondary)
+                Text("暫不提供自動設定，以免改動你原有的全域 Agent 配置；只可安裝與檢查現有設定。").font(.caption).foregroundStyle(.secondary)
             }
+              }.padding(.top,12)
+            } label: {Label("進階工具（選填，可稍後設定）",systemImage:"slider.horizontal.3").font(.headline)}
         }
     }
     var gitStatusText:String {
@@ -394,10 +403,11 @@ struct ContentView:View {
     var vaultSheet:some View{
         VStack(alignment:.leading,spacing:16){
             Text("連接 Bitwarden 機器帳號").font(.title2.bold())
-            Text("在 Bitwarden Secrets Manager 建立僅有必要讀取權限的機器帳號，將存取權杖輸入此本機安全欄位。不是 Bitwarden 網頁登入密碼。").fixedSize(horizontal:false,vertical:true)
+            Text("在 Bitwarden Secrets Manager 建立僅有必要讀取權限的機器帳號。輸入專案名稱及存取權杖，這不是網頁登入密碼。").fixedSize(horizontal:false,vertical:true)
             Link("開啟官方建立權杖說明",destination:URL(string:"https://bitwarden.com/help/access-tokens/")!)
+            TextField("Secrets Manager 專案名稱",text:$hub.vaultProject).textFieldStyle(.roundedBorder)
             SecureField("機器存取權杖",text:$token).textFieldStyle(.roundedBorder)
-            Text("只在驗證成功後存進 macOS 鑰匙圈。AI Hub 不列印或保存 Vault 內的秘密。").font(.caption).foregroundStyle(.secondary)
+            Text("只有確認指定專案可讀後，才將機器憑證存進 macOS 鑰匙圈。尚未啟用金鑰注入。").font(.caption).foregroundStyle(.secondary)
             HStack{Spacer();Button("取消"){token="";showVault=false};Button("驗證並連接"){let value=token.trimmingCharacters(in:.whitespacesAndNewlines);token="";showVault=false;hub.verifyVault(value)}.buttonStyle(.borderedProminent).disabled(token.isEmpty || hub.vaultBusy)}
         }.padding(24).frame(width:480)
     }

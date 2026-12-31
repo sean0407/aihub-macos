@@ -12,7 +12,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp core/hub.py "$APP/Contents/Resources/hub.py"
 "$PY" - "$APP/Contents/Info.plist" "$PY" <<'PYCODE'
 import plistlib,sys
-data={"CFBundleName":"AI Hub","CFBundleDisplayName":"AI Hub","CFBundleIdentifier":"org.aihub.localbeta","CFBundlePackageType":"APPL","CFBundleExecutable":"AIHub","CFBundleVersion":"2","CFBundleShortVersionString":"0.2.0","LSMinimumSystemVersion":"13.0","NSHighResolutionCapable":True,"AIHubPython":"/usr/bin/python3"}
+data={"CFBundleName":"AI Hub","CFBundleDisplayName":"AI Hub","CFBundleIdentifier":"org.aihub.localbeta","CFBundlePackageType":"APPL","CFBundleExecutable":"AIHub","CFBundleVersion":"3","CFBundleShortVersionString":"0.3.0","LSMinimumSystemVersion":"13.0","NSHighResolutionCapable":True,"AIHubPython":"/usr/bin/python3"}
 with open(sys.argv[1],"wb") as f: plistlib.dump(data,f)
 PYCODE
 xcrun swiftc -swift-version 5 -parse-as-library -O -framework SwiftUI -framework AppKit -framework Security macos/AIHub.swift -o "$APP/Contents/MacOS/AIHub"
