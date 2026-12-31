@@ -2,14 +2,13 @@
 """AI Hub's local control plane. No web listener, no stored model credentials."""
 from __future__ import annotations
 import argparse, contextlib, datetime, hashlib, io, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 ROOT=pathlib.Path(os.environ.get("AIHUB_HOME",str(pathlib.Path.home()/"Library/Application Support/AIHub"))).expanduser()
 AGENTS={"claude": ("Claude Code","claude"), "codex":("Codex","codex"),"grok":("Grok Build","grok"),"muse":("Muse Code","muse")}
 REPO_RE=re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE=re.compile(r"^[a-f0-9]{40}$")
-MAX_ARCHIVE=80*1024*1024
-MAX_FILE=512*1024
 BASE_RULES={"AGENTS.md","CLAUDE.md","GLOBAL-AGENT-RULES.md","SHARED-AGENT-RULES.md"}
 class HubError(Exception): pass
 def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
@@ -66,9 +65,9 @@ def github_status():
 def github_repositories():
     status=github_status()
     if status["status"]!="connected": raise HubError("先完成 GitHub 登入並重新檢查。")
-    raw=gh(["repo","list",status["account"],"--limit","100","--json","nameWithOwner,visibility"],timeout=20)
-    rows=json.loads(raw)
-    return [{"name":repo_path(r["nameWithOwner"]),"visibility":r["visibility"]} for r in rows if isinstance(r,dict) and isinstance(r.get("nameWithOwner"),str)]
+    raw=gh(["api","--hostname","github.com","user/repos?affiliation=owner,collaborator,organization_member&per_page=100","--paginate","--jq",".[] | {name:.full_name,visibility:.visibility}"],timeout=None)
+    rows=[json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+    return [{"name":repo_path(r["name"]),"visibility":str(r["visibility"]).upper()} for r in rows]
 def gh(args, timeout=90):
     binary=find_cli("gh")
     if not binary: raise HubError("未安裝 GitHub CLI（gh）。請先安裝並使用原廠登入。")
@@ -88,7 +87,6 @@ def useful(rel):
     return p.parts[0] in {"skills","plugins",".agents"} and p.name=="SKILL.md" and "archive" not in p.parts
 def snapshot_from_archive(payload, sha, repo, demo=False):
     if not SHA_RE.fullmatch(sha): raise HubError("無有效 Git 版本")
-    if len(payload)>MAX_ARCHIVE: raise HubError("規則庫超過預設大小上限")
     dest=ROOT/"snapshots"/sha
     if dest.exists():
         manifest=read_json(dest/"manifest.json",{})
@@ -103,11 +101,10 @@ def snapshot_from_archive(payload, sha, repo, demo=False):
                 if not valid_member(m.name): continue
                 rel="/".join(pathlib.PurePosixPath(m.name).parts[1:])
                 if not useful(rel): continue
-                if not m.isfile() or m.size>MAX_FILE: raise HubError("規則庫包含不安全或過大的檔案")
+                if not m.isfile(): raise HubError("規則庫包含不安全的檔案")
                 blob=t.extractfile(m).read()
                 blob.decode("utf-8")
                 if any(x["path"]==rel for x in entries): raise HubError("規則庫含重複檔案")
-                if len(entries)>3000: raise HubError("規則庫檔案數過多")
                 path=temp/rel; path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
                 path.write_bytes(blob); path.chmod(0o600)
                 entries.append({"path":rel,"sha256":hashlib.sha256(blob).hexdigest()})
@@ -118,11 +115,108 @@ def snapshot_from_archive(payload, sha, repo, demo=False):
         return manifest
     finally:
         if temp.exists(): shutil.rmtree(temp)
+def valid_rel(rel):
+    if not isinstance(rel,str) or not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel: return False
+    return all(p not in {"",".","..",".git"} for p in rel.split("/"))
+def file_hash(path, git_size=None):
+    sha=hashlib.sha256()
+    git=hashlib.sha1() if git_size is not None else None
+    if git is not None: git.update(("blob "+str(git_size)+"\0").encode())
+    with path.open("rb") as f:
+        for data in iter(lambda:f.read(1024*1024),b""):
+            sha.update(data)
+            if git is not None: git.update(data)
+    return sha.hexdigest(),git.hexdigest() if git else None
 def verify_snapshot(path, manifest):
     for entry in manifest.get("files",[]):
-        p=path/entry["path"]
-        if not p.is_file() or p.is_symlink() or hashlib.sha256(p.read_bytes()).hexdigest()!=entry["sha256"]: raise HubError("快照完整性檢查失敗")
+        rel=entry["path"]
+        if not valid_rel(rel): raise HubError("快照路徑不安全")
+        p=path/rel
+        if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(path.resolve()) or file_hash(p)[0]!=entry["sha256"]:
+            raise HubError("快照完整性檢查失敗")
     if not manifest.get("files"): raise HubError("無有效快照")
+def snapshot_path(sha):
+    base=ROOT/"snapshots"/sha
+    complete=ROOT/"snapshots"/(sha+"-full")
+    return complete if complete.exists() else base
+def git_api(repo, endpoint, args=(), timeout=None):
+    return gh(["api","--hostname","github.com",f"repos/{repo}"+("/"+endpoint if endpoint else ""),*args],timeout=timeout)
+def git_tree(repo, tree_sha):
+    if not SHA_RE.fullmatch(tree_sha): raise HubError("無有效 Git tree 版本")
+    result=json.loads(git_api(repo,f"git/trees/{tree_sha}?recursive=1"))
+    if not result.get("truncated"):
+        return result["tree"]
+    # GitHub truncates very large recursive trees; traverse subtrees instead of treating this as a file-count limit.
+    pending=[("",tree_sha)]; all_entries=[]
+    while pending:
+        prefix,sha=pending.pop()
+        data=json.loads(git_api(repo,f"git/trees/{sha}"))
+        if data.get("truncated"): raise HubError("GitHub 未能完整列出單層樹狀目錄；保留原本快照")
+        for entry in data["tree"]:
+            rel=prefix+entry["path"]
+            if not valid_rel(rel): raise HubError("GitHub 回傳不安全的檔案路徑")
+            row={**entry,"path":rel}
+            all_entries.append(row)
+            if entry["type"]=="tree": pending.append((rel+"/",entry["sha"]))
+    return all_entries
+ROOT_CONFIG={"AGENTS.md","CLAUDE.md","GLOBAL-AGENT-RULES.md","SHARED-AGENT-RULES.md","MCP.md","mcp.json",".mcp.json","mcp-config.json",".claude/settings.json",".codex/config.toml"}
+def select_tree(entries):
+    # Synchronize complete Skill directories and known rule/MCP files; never execute their contents.
+    valid=[e for e in entries if isinstance(e.get("path"),str) and valid_rel(e["path"])]
+    skill_dirs={str(pathlib.PurePosixPath(e["path"]).parent) for e in valid
+                if e.get("type")=="blob" and pathlib.PurePosixPath(e["path"]).name=="SKILL.md" and e["path"].split("/")[0] in {"skills","plugins",".agents",".claude"}}
+    picked=[]; skipped=[]
+    for entry in valid:
+        rel=entry["path"]
+        parts=rel.split("/")
+        file_name=parts[-1].lower()
+        if not (rel in ROOT_CONFIG or parts[0] in {"mcp","mcp-servers"} or any(rel.startswith(root+"/") for root in skill_dirs)):
+            continue
+        if entry.get("type")=="tree": continue
+        if entry.get("type")!="blob" or entry.get("mode") not in {"100644","100755"}:
+            skipped.append({"path":rel,"reason":"非一般檔案（符號連結或子模組）"});continue
+        if file_name in {".env","credentials.json","secrets.json"} or file_name.startswith(".env.") or file_name.endswith((".pem",".key",".p12",".pfx")):
+            skipped.append({"path":rel,"reason":"可能包含憑證，未複製"});continue
+        if not SHA_RE.fullmatch(entry.get("sha","")) or not isinstance(entry.get("size"),int) or entry["size"]<0:
+            raise HubError("GitHub 回傳無效的檔案版本")
+        picked.append(entry)
+    return picked,skipped
+def fetch_blob_file(repo,entry,path):
+    binary=find_cli("gh")
+    if not binary: raise HubError("未安裝 GitHub CLI")
+    with path.open("xb") as out:
+        p=subprocess.run([binary,"api","--hostname","github.com",f"repos/{repo}/git/blobs/{entry['sha']}","-H","Accept: application/vnd.github.raw+json"],env=safe_env(),stdout=out,stderr=subprocess.DEVNULL,check=False)
+    if p.returncode: raise HubError("GitHub 未能下載規則檔案；請確認連線、權限或 GitHub 服務限制。原有快照保留。")
+    path.chmod(0o600)
+    if path.stat().st_size!=entry["size"]: raise HubError("GitHub 檔案長度與固定版本不符；原有快照保留")
+    digest,git_digest=file_hash(path,entry["size"])
+    if git_digest!=entry["sha"]: raise HubError("GitHub 檔案完整性與固定版本不符；原有快照保留")
+    return {"path":entry["path"],"sha256":digest,"git_sha":git_digest}
+def snapshot_from_tree(repo,sha,tree_sha):
+    if not SHA_RE.fullmatch(sha): raise HubError("無有效 Git 版本")
+    dest=snapshot_path(sha)
+    if dest.exists():
+        previous=read_json(dest/"manifest.json",{})
+        if previous.get("repo")!=repo or previous.get("demo"): raise HubError("快照來源不一致")
+        verify_snapshot(dest,previous)
+        if previous.get("format")==2: return previous
+        # Retain prior valid snapshot; newly selected supporting files live in a separate complete snapshot.
+        dest=ROOT/"snapshots"/(sha+"-full")
+    picked,skipped=select_tree(git_tree(repo,tree_sha))
+    if not any(e["path"]=="AGENTS.md" for e in picked): raise HubError("找不到 AGENTS.md；保留目前版本")
+    names=[e["path"].casefold() for e in picked]
+    if len(set(names))!=len(names): raise HubError("規則庫有同名大小寫衝突；原有快照保留")
+    temp=pathlib.Path(tempfile.mkdtemp(prefix=".staging-",dir=ROOT/"snapshots"))
+    try:
+        for entry in picked:
+            (temp/entry["path"]).parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        # Download only selected blobs, with bounded concurrency (not a quota or size restriction).
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            entries=list(pool.map(lambda e:fetch_blob_file(repo,e,temp/e["path"]),picked))
+        manifest={"version":sha,"repo":repo,"demo":False,"format":2,"files":sorted(entries,key=lambda e:e["path"]),"skipped":skipped,"synced_at":now()}
+        atomic_json(temp/"manifest.json",manifest);os.replace(temp,dest);return manifest
+    finally:
+        if temp.exists():shutil.rmtree(temp)
 def demo_archive(version="1"):
     files={"AGENTS.md":f"# AI Hub 測試規則 {version}\n僅使用虛構資料。不得修改正式專案。\n","skills/test-skill/SKILL.md":"---\nname: test-skill\ndescription: 合成測試技能\n---\n回覆測試識別。\n"}
     b=io.BytesIO()
@@ -131,17 +225,17 @@ def demo_archive(version="1"):
             data=s.encode(); m=tarfile.TarInfo("fixture/"+rel); m.size=len(data); t.addfile(m,io.BytesIO(data))
     return b.getvalue(),hashlib.sha1(("fixture-"+version).encode()).hexdigest()
 def sync(repo, demo=False, version="1"):
-    if not demo: repo=repo_path(repo)
     if demo: archive,sha=demo_archive(version); repo="fixture/demo"
     else:
-        branch=gh(["api","--hostname","github.com",f"repos/{repo}","--jq",".default_branch"]).decode().strip()
-        if not branch or len(branch)>200 or any(c in branch for c in "\r\n?&#"): raise HubError("無有效 GitHub 預設分支")
+        repo=repo_path(repo)
+        branch=git_api(repo,"",["--jq",".default_branch"]).decode().strip()
+        if not branch or any(c in branch for c in "\r\n?&#"): raise HubError("無有效 GitHub 預設分支")
         from urllib.parse import quote
-        sha=gh(["api","--hostname","github.com",f"repos/{repo}/commits/{quote(branch,safe='')}","--jq",".sha"]).decode().strip()
+        commit=json.loads(git_api(repo,f"commits/{quote(branch,safe='')}"))
+        sha=commit["sha"];tree_sha=commit["commit"]["tree"]["sha"]
         if not SHA_RE.fullmatch(sha): raise HubError("GitHub 無有效 commit SHA")
-        archive=gh(["api","--hostname","github.com",f"repos/{repo}/tarball/{sha}"],timeout=180)
     with locked():
-        m=snapshot_from_archive(archive,sha,repo,demo)
+        m=snapshot_from_archive(archive,sha,repo,True) if demo else snapshot_from_tree(repo,sha,tree_sha)
         c=settings(); c["repo"]=repo if not demo else c["repo"]
         if demo:
             c["demo_snapshot"]=sha
@@ -155,7 +249,7 @@ def current():
     c=settings(); sha=c.get("snapshot")
     if not sha: return None
     if not SHA_RE.fullmatch(sha): raise HubError("無有效版本")
-    path=ROOT/"snapshots"/sha; m=read_json(path/"manifest.json",{})
+    path=snapshot_path(sha); m=read_json(path/"manifest.json",{})
     verify_snapshot(path,m)
     return m
 def enable(agent,yes):
@@ -167,7 +261,7 @@ def tasks(): return read_json(ROOT/"tasks.json",[])
 def task_create(agent,mode,title,key=None):
     if agent not in AGENTS: raise HubError("未知 Agent")
     if mode!="demo": raise HubError("正式執行尚未在 Mac／原廠帳號實測，初版僅開放合成任務。")
-    if not title.strip() or len(title)>256: raise HubError("請輸入 1–256 字的任務名稱")
+    if not title.strip(): raise HubError("請輸入任務名稱")
     with locked():
         c=settings(); sha=c.get("demo_snapshot")
         if sha and SHA_RE.fullmatch(sha):

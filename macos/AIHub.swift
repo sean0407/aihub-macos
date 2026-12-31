@@ -6,7 +6,8 @@ import Security
 struct AgentRow: Codable, Identifiable { let id: String; let name: String; let installed: Bool; let path: String?; let supported_live: Bool; let enabled: Bool }
 struct Config: Codable { let repo: String; let enabled: [String]; let snapshot: String?; let demo_snapshot: String?; let synced_at: String? }
 struct RuleFile: Codable, Identifiable { let path: String; let sha256: String; var id: String { path } }
-struct Snapshot: Codable { let version: String; let repo: String; let demo: Bool; let files: [RuleFile]; let synced_at: String }
+struct SkippedRule: Codable,Identifiable {let path:String;let reason:String;var id:String{path}}
+struct Snapshot: Codable { let version: String; let repo: String; let demo: Bool; let files: [RuleFile]; let synced_at: String; let skipped:[SkippedRule]? }
 struct Job: Codable, Identifiable { let id: String; let key: String; let agent: String; let mode: String; let title: String; let state: String; let version: Int; let rules_version: String; let created_at: String; let native_session: String?; let note: String? }
 struct Dependency: Codable { let installed: Bool; let path: String?; let status: String? }
 struct GitHubStatus: Codable { let installed: Bool; let status: String; let account: String?; let path: String? }
@@ -247,7 +248,7 @@ struct ContentView:View {
                 }
             }.listStyle(.sidebar).navigationSplitViewColumnWidth(min:170,ideal:190,max:220)
               .safeAreaInset(edge:.bottom){VStack(alignment:.leading,spacing:5){
-                  Text("AI Hub").font(.headline);Text("0.3 · 本機開發預覽").font(.caption).foregroundStyle(.secondary)
+                  Text("AI Hub").font(.headline);Text("0.4 · 本機開發預覽").font(.caption).foregroundStyle(.secondary)
               }.frame(maxWidth:.infinity,alignment:.leading).padding(16)}
         } detail: {
             ScrollView {
@@ -354,16 +355,20 @@ struct ContentView:View {
                     Button("選擇規則庫"){showRepoPicker=true;repoQuery="";hub.listRepos()}.disabled(!gitConnected)
                 }
                 Button("同步這份規則"){hub.perform(["sync","--repo",hub.repo])}.buttonStyle(.borderedProminent).disabled(!gitConnected || hub.repo.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || hub.busy)
+                if hub.busy {Label("正在逐一讀取選定版本的規則及工具檔案；完整驗證後才切換。",systemImage:"arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)}
                 if let snap=hub.state?.snapshot, !snap.demo{
                     Divider()
                     Label("已同步 "+snap.repo,systemImage:"checkmark.circle.fill").foregroundStyle(.green)
                     Text("版本 "+String(snap.version.prefix(10))+" · "+String(snap.files.count)+" 個規則檔").font(.subheadline).foregroundStyle(.secondary)
                 } else {Text("目前尚無正式共用規則。選擇 repo 後按一次同步。").font(.subheadline).foregroundStyle(.secondary)}
             }
-            Card("已同步的規範","查看實際抓到的 AGENTS.md 與 Skills；此版本僅建立唯讀快照，不自動改其他 Agent 的原生設定。",icon:"doc.text"){
+            Card("已同步的規範","查看 AGENTS.md、完整 Skill 資料夾與 MCP 設定。僅建立唯讀快照，不執行來源檔案或改其他 Agent 的原生設定。",icon:"doc.text"){
                 if let snap=hub.state?.snapshot, !snap.demo {
-                    ForEach(Array(snap.files.prefix(25))){file in HStack{Image(systemName:file.path.hasSuffix("SKILL.md") ? "puzzlepiece":"doc.text").foregroundStyle(.secondary);Text(file.path).lineLimit(1).truncationMode(.middle);Spacer()}.font(.callout);Divider()}
-                    if snap.files.count>25 {Text("另外 \(snap.files.count-25) 個檔案已保存在快照。").font(.caption).foregroundStyle(.secondary)}
+                    ForEach(snap.files){file in HStack{Image(systemName:file.path.hasSuffix("SKILL.md") ? "puzzlepiece":"doc.text").foregroundStyle(.secondary);Text(file.path).lineLimit(1).truncationMode(.middle);Spacer()}.font(.callout);Divider()}
+                    if let skipped=snap.skipped,!skipped.isEmpty {
+                        Text("未複製的非一般檔案／憑證（安全規則，不是容量限制）").font(.caption).foregroundStyle(.secondary)
+                        ForEach(skipped){item in Text(item.path+" · "+item.reason).font(.caption).foregroundStyle(.secondary)}
+                    }
                 }else{Text("這裡會顯示同步結果。").foregroundStyle(.secondary)}
             }
             Card("工具與權限","Bitwarden 和 Concord 從開始使用頁面個別接入。MCP／Skills 的跨 Agent 自動套用還在開發，未完成前不會偷偷覆寫設定。",icon:"slider.horizontal.3"){
