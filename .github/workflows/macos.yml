@@ -13,10 +13,10 @@ jobs:
   compile-test:
     runs-on: macos-14
     timeout-minutes: 15
-    env:
-      AIHUB_HOME: ${{ runner.temp }}/aihub-fixture
     steps:
       - uses: actions/checkout@v4
+      - name: Configure isolated fixture directory
+        run: echo "AIHUB_HOME=$RUNNER_TEMP/aihub-fixture" >> "$GITHUB_ENV"
       - name: Core tests
         run: python3 -m unittest discover -s tests -v
       - name: Compile native SwiftUI app
@@ -27,9 +27,11 @@ jobs:
           codesign --verify --deep --strict 'dist/AI Hub.app'
           python3 core/hub.py sync --demo
           python3 core/hub.py state
+      - name: Archive app bundle preserving permissions
+        run: ditto -c -k --keepParent "dist/AI Hub.app" dist/AI-Hub-native-preview.zip
       - name: Upload developer preview (requires local Python 3)
         uses: actions/upload-artifact@v4
         with:
           name: AI-Hub-native-preview
-          path: dist/AI Hub.app
+          path: dist/AI-Hub-native-preview.zip
           retention-days: 7
