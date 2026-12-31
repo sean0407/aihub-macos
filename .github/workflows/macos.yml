@@ -1,0 +1,35 @@
+name: macOS native beta
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compile-test:
+    runs-on: macos-14
+    timeout-minutes: 15
+    env:
+      AIHUB_HOME: ${{ runner.temp }}/aihub-fixture
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Compile native SwiftUI app
+        run: bash build-mac.sh
+      - name: Verify app bundle
+        run: |
+          test -x 'dist/AI Hub.app/Contents/MacOS/AIHub'
+          codesign --verify --deep --strict 'dist/AI Hub.app'
+          python3 core/hub.py sync --demo
+          python3 core/hub.py state
+      - name: Upload developer preview (requires local Python 3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Hub-native-preview
+          path: dist/AI Hub.app
+          retention-days: 7

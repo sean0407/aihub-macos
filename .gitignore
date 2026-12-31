@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+dist/
+*.zip
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.sqlite*
+.DS_Store
