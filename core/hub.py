@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """AI Hub's local control plane. No web listener, no stored model credentials."""
 from __future__ import annotations
-import argparse, contextlib, datetime, hashlib, io, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, uuid
-from concurrent.futures import ThreadPoolExecutor
+import argparse, contextlib, datetime, hashlib, io, json, os, pathlib, re, shlex, shutil, subprocess, sys, tarfile, tempfile, unicodedata, uuid
 from typing import Any
 
 ROOT=pathlib.Path(os.environ.get("AIHUB_HOME",str(pathlib.Path.home()/"Library/Application Support/AIHub"))).expanduser()
@@ -51,17 +50,21 @@ def safe_env():
     return {k:v for k,v in os.environ.items() if k not in denied and not any(x in k.upper() for x in ("API_KEY","TOKEN","SECRET","PASSWORD"))}
 def github_status():
     binary=find_cli("gh")
-    if not binary: return {"installed":False,"status":"missing","account":None,"path":None}
+    if not binary:return {"installed":False,"status":"missing","account":None,"path":None}
+    # Verify real API access; do not infer logout from an arbitrary CLI failure or leak stderr.
+    def result(status,account=None):return {"installed":True,"status":status,"account":account,"path":binary}
     try:
-        p=subprocess.run([binary,"api","--hostname","github.com","user","--jq",".login"],env=safe_env(),capture_output=True,timeout=12,check=False)
+        p=subprocess.run([binary,"api","--hostname","github.com","user","--jq",".login"],env=safe_env(),capture_output=True,timeout=25,check=False)
         login=p.stdout.decode("utf-8",errors="replace").strip()
-        if p.returncode==0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}",login):
-            return {"installed":True,"status":"connected","account":login,"path":binary}
-        # Never surface stderr (may contain credentials). Avoid treating network failure as logout.
-        auth=subprocess.run([binary,"auth","status","--hostname","github.com"],env=safe_env(),capture_output=True,timeout=8,check=False)
-        return {"installed":True,"status":"unverified" if auth.returncode==0 else "login_required","account":None,"path":binary}
-    except (OSError,subprocess.TimeoutExpired):
-        return {"installed":True,"status":"unverified","account":None,"path":binary}
+        if p.returncode==0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}",login):return result("connected",login)
+        message=p.stderr.decode("utf-8",errors="replace").lower()
+        if any(s in message for s in ("rate limit","http 429")):return result("rate_limited")
+        if any(s in message for s in ("keychain","keyring","interaction not allowed")):return result("credential_unavailable")
+        if any(s in message for s in ("http 401","bad credentials","not logged in","gh auth login","authentication required")):return result("login_required")
+        if any(s in message for s in ("dial tcp","network","connection","timeout","timed out","proxy","no such host","certificate")):return result("network_unavailable")
+        return result("unverified")
+    except subprocess.TimeoutExpired:return result("network_unavailable")
+    except OSError:return result("unverified")
 def github_repositories():
     status=github_status()
     if status["status"]!="connected": raise HubError("先完成 GitHub 登入並重新檢查。")
@@ -192,6 +195,81 @@ def fetch_blob_file(repo,entry,path):
     digest,git_digest=file_hash(path,entry["size"])
     if git_digest!=entry["sha"]: raise HubError("GitHub 檔案完整性與固定版本不符；原有快照保留")
     return {"path":entry["path"],"sha256":digest,"git_sha":git_digest}
+def git_transport_env():
+    # The Git credential helper reads the existing CLI keyring directly. Never export a token.
+    # Do not inherit Git config, hooks, model secrets or user-provided audit/trace variables.
+    allowed={"PATH","HOME","TMPDIR","LANG","LC_ALL","LC_CTYPE","XDG_CONFIG_HOME","GH_CONFIG_DIR","SSL_CERT_FILE","SSL_CERT_DIR"}
+    env={k:v for k,v in safe_env().items() if k in allowed}
+    env.update({"GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":os.devnull,
+        "GIT_TERMINAL_PROMPT":"0","GIT_ASKPASS":"/usr/bin/false","GIT_NO_LAZY_FETCH":"1"})
+    return env
+
+def git_transport_command(args, gh_path, git_path):
+    # Reset all inherited credential helpers for this invocation only; GH handles the credential IPC.
+    return [git_path,"-c","credential.helper=","-c","credential.helper=!"+shlex.quote(gh_path)+" auth git-credential",
+            "-c","core.hooksPath="+os.devnull,*args]
+
+def git_transport_run(args, directory, gh_path, git_path, payload=None):
+    process=subprocess.run(git_transport_command(args,gh_path,git_path),cwd=directory,env=git_transport_env(),
+        input=payload,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=False)
+    if process.returncode: raise HubError("Git 傳輸未完成；請檢查 GitHub 授權、網路及 Git 版本。原有快照保留。")
+    return process.stdout
+
+def read_batch_blob(stream, entry, path):
+    # cat-file --batch framing is exact bytes; do not use path names as Git patterns.
+    header=stream.readline()
+    expected=f"{entry['sha']} blob {entry['size']}\n".encode()
+    if header!=expected: raise HubError("Git 檔案版本或長度不一致；原有快照保留")
+    digest=hashlib.sha256()
+    git_digest=hashlib.sha1(("blob "+str(entry["size"])+"\0").encode())
+    remaining=entry["size"]
+    with path.open("xb") as output:
+        while remaining:
+            data=stream.read(min(remaining,1024*1024))
+            if not data: raise HubError("Git 檔案提早結束；原有快照保留")
+            output.write(data); digest.update(data); git_digest.update(data); remaining-=len(data)
+    if stream.read(1)!=b"\n" or git_digest.hexdigest()!=entry["sha"]:
+        raise HubError("Git 檔案完整性與固定版本不符；原有快照保留")
+    path.chmod(0o600)
+    return {"path":entry["path"],"sha256":digest.hexdigest(),"git_sha":git_digest.hexdigest()}
+
+def fetch_selected_blobs(repo, sha, tree_sha, picked, destination):
+    # One authenticated, no-checkout Git transport and one batch fetch request;
+    # no one-REST-request-per-file, no arbitrary file count or capacity ceilings.
+    gh_path=find_cli("gh"); git_path=find_cli("git")
+    if not gh_path or not git_path: raise HubError("找不到 Git 或 GitHub CLI。請先安裝並使用原廠登入。")
+    if not SHA_RE.fullmatch(sha) or not SHA_RE.fullmatch(tree_sha): raise HubError("無有效 Git 版本")
+    remote="https://github.com/"+repo_path(repo)+".git"
+    # Separate private Git object database; removed even after failure and never opened as a working tree.
+    with tempfile.TemporaryDirectory(prefix=".git-transport-",dir=ROOT/"snapshots") as tmp:
+        def run(*args,payload=None): return git_transport_run(args,tmp,gh_path,git_path,payload)
+        run("init","--bare","--quiet")
+        run("remote","add","origin",remote)
+        run("config","remote.origin.promisor","true")
+        run("config","remote.origin.partialclonefilter","blob:none")
+        run("fetch","--quiet","--no-tags","--depth=1","--filter=blob:none","origin",sha)
+        if run("rev-parse","FETCH_HEAD").decode().strip()!=sha or run("rev-parse",sha+"^{tree}").decode().strip()!=tree_sha:
+            raise HubError("Git 傳回的提交或 tree 與固定版本不符；原有快照保留")
+        unique=sorted({e["sha"] for e in picked})
+        if any(not SHA_RE.fullmatch(blob) for blob in unique): raise HubError("無有效 Git 檔案版本")
+        # Explicit wants by object SHA; no shell patterns or path quoting and no lazy per-file network fetches.
+        run("fetch","--quiet","--no-tags","--no-write-fetch-head","--filter=blob:none","--stdin","origin",payload=("\n".join(unique)+"\n").encode())
+        batch=subprocess.Popen(git_transport_command(["--no-lazy-fetch","cat-file","--batch"],gh_path,git_path),
+            cwd=tmp,env=git_transport_env(),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        try:
+            manifest=[]
+            for entry in picked:
+                batch.stdin.write((entry["sha"]+"\n").encode());batch.stdin.flush()
+                manifest.append(read_batch_blob(batch.stdout,entry,destination/entry["path"]))
+            batch.stdin.close()
+            if batch.wait()!=0: raise HubError("Git 檔案批次讀取未完成；原有快照保留")
+            return manifest
+        finally:
+            if batch.poll() is None:
+                batch.terminate();batch.wait()
+            if batch.stdin and not batch.stdin.closed:batch.stdin.close()
+            if batch.stdout:batch.stdout.close()
+
 def snapshot_from_tree(repo,sha,tree_sha):
     if not SHA_RE.fullmatch(sha): raise HubError("無有效 Git 版本")
     dest=snapshot_path(sha)
@@ -204,15 +282,13 @@ def snapshot_from_tree(repo,sha,tree_sha):
         dest=ROOT/"snapshots"/(sha+"-full")
     picked,skipped=select_tree(git_tree(repo,tree_sha))
     if not any(e["path"]=="AGENTS.md" for e in picked): raise HubError("找不到 AGENTS.md；保留目前版本")
-    names=[e["path"].casefold() for e in picked]
+    names=[unicodedata.normalize("NFC",e["path"]).casefold() for e in picked]
     if len(set(names))!=len(names): raise HubError("規則庫有同名大小寫衝突；原有快照保留")
     temp=pathlib.Path(tempfile.mkdtemp(prefix=".staging-",dir=ROOT/"snapshots"))
     try:
         for entry in picked:
             (temp/entry["path"]).parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        # Download only selected blobs, with bounded concurrency (not a quota or size restriction).
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            entries=list(pool.map(lambda e:fetch_blob_file(repo,e,temp/e["path"]),picked))
+        entries=fetch_selected_blobs(repo,sha,tree_sha,picked,temp)
         manifest={"version":sha,"repo":repo,"demo":False,"format":2,"files":sorted(entries,key=lambda e:e["path"]),"skipped":skipped,"synced_at":now()}
         atomic_json(temp/"manifest.json",manifest);os.replace(temp,dest);return manifest
     finally:

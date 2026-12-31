@@ -1,4 +1,4 @@
-import sys, tempfile, pathlib, unittest, subprocess, os, hashlib, json
+import sys, tempfile, pathlib, unittest, subprocess, os, hashlib, json, io
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/"core"))
 import hub
@@ -59,7 +59,7 @@ class HubTests(unittest.TestCase):
     def test_github_status_never_displays_failed_output(self):
         with patch.object(hub,"find_cli",return_value="/fake/gh"),patch.object(hub.subprocess,"run",return_value=subprocess.CompletedProcess([],1,b"secret text",b"secret error")):
             result=hub.github_status()
-            self.assertEqual(result["status"],"login_required")
+            self.assertEqual(result["status"],"unverified")
             self.assertNotIn("secret",str(result))
     def test_github_repos_requires_verified_login(self):
         with patch.object(hub,"github_status",return_value={"status":"unverified"}):
@@ -83,11 +83,15 @@ class HubTests(unittest.TestCase):
         entries += [{"path":"other/big-video.mov","type":"blob","mode":"100644","size":900_000_000,"sha":"f"*40},{"path":"skills/demonstration/.env","type":"blob","mode":"100644","size":90,"sha":"b"*40}]
         by_sha={blobid(data):data for data in payloads.values()}
         requests=[]
-        def fake_run(args,**kwargs):
-            sha=args[4].split("/")[-1]
-            requests.append(sha);kwargs["stdout"].write(by_sha[sha])
-            return subprocess.CompletedProcess(args,0)
-        with patch.object(hub,"git_tree",return_value=entries),patch.object(hub,"find_cli",return_value="/fake/gh"),patch.object(hub.subprocess,"run",side_effect=fake_run):
+        def fake_batch(repo,sha,tree,picked,destination):
+            requests.extend(picked)
+            results=[]
+            for entry in picked:
+                data=by_sha[entry["sha"]]
+                stream=io.BytesIO(f"{entry['sha']} blob {len(data)}\n".encode()+data+b"\n")
+                results.append(hub.read_batch_blob(stream,entry,destination/entry["path"]))
+            return results
+        with patch.object(hub,"git_tree",return_value=entries),patch.object(hub,"fetch_selected_blobs",side_effect=fake_batch):
             m=hub.snapshot_from_tree("example/rules","a"*40,"c"*40)
             self.assertEqual(set(x["path"] for x in m["files"]),set(payloads))
             self.assertEqual(len(requests),len(payloads))
@@ -105,8 +109,10 @@ class HubTests(unittest.TestCase):
         self.setup_demo()
         prior=hub.current()["version"]
         entries=[{"path":"AGENTS.md","mode":"100644","type":"blob","size":10,"sha":"c"*40}]
-        def fake_run(args,**kwargs):kwargs["stdout"].write(b"unexpected");return subprocess.CompletedProcess(args,0)
-        with patch.object(hub,"git_tree",return_value=entries),patch.object(hub,"find_cli",return_value="/fake/gh"),patch.object(hub.subprocess,"run",side_effect=fake_run):
+        def fake_batch(repo,sha,tree,picked,destination):
+            entry=picked[0]
+            return [hub.read_batch_blob(io.BytesIO(b"wrong framing\n"),entry,destination/entry["path"])]
+        with patch.object(hub,"git_tree",return_value=entries),patch.object(hub,"fetch_selected_blobs",side_effect=fake_batch):
             with self.assertRaises(hub.HubError):hub.snapshot_from_tree("example/rules","a"*40,"b"*40)
         self.assertEqual(hub.current()["version"],prior)
         self.assertFalse(hub.snapshot_path("a"*40).exists())
@@ -115,4 +121,37 @@ class HubTests(unittest.TestCase):
         with patch.object(hub,"github_status",return_value={"status":"connected","account":"example"}),patch.object(hub,"gh",return_value=data) as call:
             self.assertEqual(len(hub.github_repositories()),2)
             self.assertIn("--paginate",call.call_args.args[0])
+    def test_batch_stream_binary_unusual_paths_and_many_files(self):
+        root=hub.ROOT/"batch";root.mkdir()
+        for index in range(1200):
+            data=bytes([index%256])+b"\n\x00"+str(index).encode()
+            sha=hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()
+            name=f"file [literal] {index} 測試.bin"
+            entry={"path":name,"size":len(data),"sha":sha}
+            result=hub.read_batch_blob(io.BytesIO(f"{sha} blob {len(data)}\n".encode()+data+b"\n"),entry,root/name)
+            self.assertEqual(result["git_sha"],sha)
+            self.assertEqual((root/name).read_bytes(),data)
+    def test_batch_stream_rejects_wrong_digest_truncation_and_missing_delimiter(self):
+        expected=b"abc"
+        sha=hashlib.sha1(b"blob 3\0"+expected).hexdigest()
+        entry={"path":"file","size":3,"sha":sha}
+        for idx,bad in enumerate((b"xyz\n",b"ab",b"abc!")):
+            with self.assertRaises(hub.HubError):
+                hub.read_batch_blob(io.BytesIO(f"{sha} blob 3\n".encode()+bad),entry,hub.ROOT/f"bad{idx}")
+    def test_git_transport_does_not_inherit_model_credentials_or_global_config(self):
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"dummy","GH_TOKEN":"dummy","GITHUB_TOKEN":"dummy","GIT_CONFIG_COUNT":"1","GIT_TRACE":"true","GH_CONFIG_DIR":"/test/gh"}):
+            env=hub.git_transport_env()
+            self.assertFalse(set(["OPENAI_API_KEY","GH_TOKEN","GITHUB_TOKEN","GIT_CONFIG_COUNT","GIT_TRACE"]) & set(env))
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"],os.devnull)
+            self.assertEqual(env["GH_CONFIG_DIR"],"/test/gh")
+        command=hub.git_transport_command(["fetch","--stdin","origin"],"/test path/gh","/usr/bin/git")
+        self.assertIn("credential.helper=",command)
+        self.assertIn("credential.helper=!'/test path/gh' auth git-credential",command)
+        self.assertIn("--stdin",command)
+    def test_github_status_sanitized_failure_categories(self):
+        for message,status in ((b"HTTP 429 rate limit exceeded secret", "rate_limited"),(b"HTTP 401 Bad credentials secret", "login_required"),(b"keychain interaction not allowed secret", "credential_unavailable"),(b"dial tcp connection timeout secret", "network_unavailable"),(b"unexpected secret","unverified")):
+            with patch.object(hub,"find_cli",return_value="/fake/gh"),patch.object(hub.subprocess,"run",return_value=subprocess.CompletedProcess([],1,b"",message)):
+                data=hub.github_status()
+                self.assertEqual(data["status"],status)
+                self.assertNotIn("secret",str(data))
 if __name__=="__main__":unittest.main()

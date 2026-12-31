@@ -18,9 +18,26 @@ struct Basic: Codable { let ok: Bool; let error: String? }
 enum HubError: LocalizedError { case message(String); var errorDescription: String? { if case .message(let text) = self { return text }; return nil } }
 
 func safeEnvironment() -> [String:String] {
-    ProcessInfo.processInfo.environment.filter { key, _ in
+    var environment = ProcessInfo.processInfo.environment.filter { key, _ in
         !["API_KEY","TOKEN","SECRET","PASSWORD","BASE_URL"].contains(where: { key.uppercased().contains($0) })
     }
+    if environment["HOME"]?.isEmpty != false { environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path }
+    return environment
+}
+private enum CoreInterpreter {
+    // Use an actual compatible Python installed on this Mac, not a CI machine's path.
+    static let path: String? = {
+        let candidates = ["/opt/homebrew/bin/python3","/usr/local/bin/python3",Bundle.main.object(forInfoDictionaryKey:"AIHubPython") as? String ?? "", "/usr/bin/python3"]
+        for version in ["(3,10)","(3,9)"] {
+            for candidate in candidates where FileManager.default.isExecutableFile(atPath:candidate) {
+                let p=Process();p.executableURL=URL(fileURLWithPath:candidate)
+                p.arguments=["-c","import sys;sys.exit(0 if sys.version_info >= "+version+" else 1)"]
+                p.environment=safeEnvironment();p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
+                do {try p.run();p.waitUntilExit();if p.terminationStatus==0{return candidate}} catch {}
+            }
+        }
+        return nil
+    }()
 }
 func runCore(_ arguments: [String]) throws -> Data {
     let p = Process(), output = Pipe()
@@ -28,15 +45,14 @@ func runCore(_ arguments: [String]) throws -> Data {
         p.executableURL = core; p.arguments = arguments
     } else {
         guard let file = Bundle.main.url(forResource:"hub",withExtension:"py"),
-              let interpreter = Bundle.main.object(forInfoDictionaryKey:"AIHubPython") as? String,
-              FileManager.default.isExecutableFile(atPath:interpreter) else { throw HubError.message("找不到本機核心或 Python。請重新執行建置腳本。") }
+              let interpreter = CoreInterpreter.path else { throw HubError.message("找不到可執行的本機核心或 Python 3.9 以上版本。") }
         p.executableURL = URL(fileURLWithPath:interpreter); p.arguments = [file.path] + arguments
     }
     p.standardOutput = output; p.standardError = FileHandle.nullDevice
     p.environment = safeEnvironment().merging(["PYTHONUNBUFFERED":"1"]){ _,new in new }
     try p.run()
     let data = output.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-    guard !data.isEmpty else { throw HubError.message("無法讀取本機狀態。") }
+    guard !data.isEmpty else { throw HubError.message("本機核心沒有回傳狀態（代碼 \(p.terminationStatus)）。請重新檢查；不代表 GitHub 已登出。") }
     return data
 }
 func decode<T:Decodable>(_ type:T.Type,_ args:[String]) throws -> T {
@@ -125,6 +141,7 @@ enum VaultKey {
                 state=next
                 if !loadedRepo { repo=next.config.repo; loadedRepo=true }
                 if !next.config.enabled.contains(selectedAgent), let first=next.config.enabled.first { selectedAgent=first }
+                if args.first=="sync" { checkGitHub() }
             } catch { self.error=error.localizedDescription }
         }
     }
@@ -136,7 +153,10 @@ enum VaultKey {
                 let value=try await Task.detached{try decode(GitHubStatus.self,["github-status"])}.value
                 git=value
                 if value.status=="connected" { loginPending=false }
-            } catch { self.error=error.localizedDescription }
+            } catch {
+                self.error=error.localizedDescription
+                git=GitHubStatus(installed:state?.github.installed ?? false,status:"unverified",account:nil,path:state?.github.path)
+            }
         }
     }
     func pollLogin() {
@@ -153,7 +173,7 @@ enum VaultKey {
         guard !busy else { return }; busy=true; error=nil
         Task {
             defer{busy=false}
-            do { repos=try await Task.detached{try decode([RepoChoice].self,["github-repos"])}.value; }
+            do { repos=try await Task.detached{try decode([RepoChoice].self,["github-repos"])}.value; checkGitHub() }
             catch{ self.error=error.localizedDescription }
         }
     }
@@ -287,14 +307,14 @@ struct PanelBody<Content: View>: View {
 }
 struct ContentView: View {
     @StateObject private var hub = HubModel()
-    @State private var page: Page? = .connect
-    @State private var showVault = false
-    @State private var token = ""
-    @State private var showRepoPicker = false
-    @State private var repoQuery = ""
-    @State private var ruleQuery = ""
-    @State private var expandOptional = false
-    @State private var confirmInstall = false
+    @HubBindingState private var page: Page? = .connect
+    @HubBindingState private var showVault = false
+    @HubBindingState private var token = ""
+    @HubBindingState private var showRepoPicker = false
+    @HubBindingState private var repoQuery = ""
+    @HubBindingState private var ruleQuery = ""
+    @HubBindingState private var expandOptional = false
+    @HubBindingState private var confirmInstall = false
     private var selected: Page { page ?? .connect }
     private var gitConnected: Bool { hub.git?.status == "connected" }
     private var realRules: Bool { hub.state?.snapshot?.demo == false }
@@ -368,14 +388,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 24) {
             Panel("1. GitHub 帳號", "密碼由 GitHub 官方管理，不會儲存在 AI Hub。") {
                 PanelRow(gitConnected ? "@" + (hub.git?.account ?? "") : gitStatusText,
-                    gitConnected ? "帳號已驗證，可以選擇共用規則庫。" : "完成官方授權後回到 App，系統會重新確認。", icon: "person.crop.circle") {
+                    gitConnected ? "帳號已驗證，可以選擇共用規則庫。" : "只要已在 Mac 終端機登入 GitHub CLI，通常不必重新授權。", icon: "person.crop.circle") {
                     Badge(title: gitConnected ? "已連線" : "未驗證", color: gitConnected ? .green : .secondary)
                 }
                 Divider().padding(.horizontal, 16)
                 PanelBody {
                     HStack(spacing: 8) {
                         Spacer(minLength: 0)
-                        Button("重新確認登入") { hub.checkGitHub() }.disabled(hub.checkingGit)
+                        Button("重新檢查連線") { hub.checkGitHub() }.disabled(hub.checkingGit)
                         if gitConnected {
                             Button("下一步：選規則庫") { page = .rules }.buttonStyle(.borderedProminent)
                         } else if hub.state?.github.installed == false {
@@ -384,8 +404,10 @@ struct ContentView: View {
                             } else {
                                 Button("下載 GitHub CLI") { hub.openWeb("https://cli.github.com/") }.buttonStyle(.borderedProminent)
                             }
-                        } else {
+                        } else if hub.git?.status=="login_required" {
                             Button("登入 GitHub") { hub.connectGitHub() }.buttonStyle(.borderedProminent).disabled(hub.checkingGit)
+                        } else {
+                            Button("繼續選規則庫") { page = .rules }.buttonStyle(.borderedProminent)
                         }
                     }
                 }
@@ -460,29 +482,32 @@ struct ContentView: View {
         if hub.checkingGit { return "正在確認 GitHub 帳號…" }
         switch hub.git?.status {
         case "missing": return "尚未找到 GitHub CLI"
-        case "login_required": return "尚未確認登入"
-        case "unverified": return "連線未驗證，請重新檢查網路"
-        default: return "等待登入確認"
+        case "login_required": return "GitHub 需要登入"
+        case "network_unavailable": return "網路連線無法驗證，請重試"
+        case "rate_limited": return "GitHub 暫時限制查詢，請稍後重試"
+        case "credential_unavailable": return "系統鑰匙圈憑證暫時無法使用"
+        case "unverified": return "帳號尚未驗證，不代表已登出"
+        default: return "正在等待帳號驗證"
         }
     }
     var rules: some View {
         VStack(alignment: .leading, spacing: 24) {
             Panel("共用規則庫", "GitHub 是唯一正本；同步只讀，不會改動私人 repo。") {
                 if !gitConnected {
-                    PanelRow("請先連接 GitHub", "登入後即可挑選規則庫。", icon: "info.circle") { Button("回到登入") { page = .connect } }
+                    PanelRow("GitHub 帳號待驗證", "若已在 Mac 登入，可直接選擇或同步規則庫，無須重新登入。", icon: "info.circle") { Button("重新檢查") { hub.checkGitHub() }.disabled(hub.checkingGit) }
                     Divider().padding(.horizontal, 16)
                 }
                 PanelBody {
                     Text("GitHub 儲存庫").font(.body.weight(.medium))
                     HStack(spacing: 8) {
                         TextField("例如 owner/workspace-skills", text: $hub.repo).textFieldStyle(.roundedBorder)
-                        Button("選擇規則庫") { showRepoPicker = true; repoQuery = ""; hub.listRepos() }.disabled(!gitConnected || hub.busy)
+                        Button("選擇規則庫") { showRepoPicker = true; repoQuery = ""; hub.listRepos() }.disabled(hub.busy)
                     }
                     HStack(spacing: 8) {
-                        if hub.busy { ProgressView().controlSize(.small); Text("驗證並同步選定版本…").font(.caption).foregroundStyle(.secondary) }
+                        if hub.busy { ProgressView().controlSize(.small); Text("GitHub 批次取得並驗證規則庫…").font(.caption).foregroundStyle(.secondary) }
                         Spacer(minLength: 0)
                         Button("同步這份規則") { hub.perform(["sync", "--repo", hub.repo]) }.buttonStyle(.borderedProminent)
-                            .disabled(!gitConnected || hub.repo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hub.busy)
+                            .disabled(hub.repo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hub.busy)
                     }
                 }
                 Divider().padding(.horizontal, 16)

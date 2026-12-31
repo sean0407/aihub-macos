@@ -2,6 +2,9 @@ import SwiftUI
 import AppKit
 import Foundation
 
+// Explicit property-wrapper alias avoids SDK macro-only @State on CLI-only macOS builds.
+typealias HubBindingState<Value> = SwiftUI.State<Value>
+
 private struct UpdateVersion: Comparable {
     let parts: [Int]
     init?(_ text: String) {
@@ -140,10 +143,10 @@ private enum UpdateService {
 #if !AIHUB_UPDATE_TEST
 struct HubUpdateButton: View {
     var canInstall = true
-    @State private var show = false
-    @State private var working = false
-    @State private var candidate: UpdateCandidate?
-    @State private var status = ""
+    @HubBindingState private var show = false
+    @HubBindingState private var working = false
+    @HubBindingState private var candidate: UpdateCandidate?
+    @HubBindingState private var status = ""
     var body: some View {
         Button { show = true; check() } label: { Label("檢查更新", systemImage:"arrow.down.circle") }
             .help("檢查 AI Hub 的新版，安裝前會先詢問")
